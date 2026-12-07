@@ -4178,7 +4178,10 @@ static int RenderUiPages(const std::wstring& dir) {
         DeleteObject(bmp);
         DeleteDC(mem);
     };
-    SwitchPage(PG_GENERAL); shot(L"general");
+    SwitchPage(PG_GENERAL);
+    shot(L"warmup"); // the first capture of a new window is often half drawn, so it is thrown away
+    DeleteFileW((dir + L"\\warmup.bmp").c_str());
+    shot(L"general");
     g_scroll[PG_GENERAL] = U(640); shot(L"general-scrolled");
     g_adv[PG_GENERAL] = true; g_scroll[PG_GENERAL] = U(330); shot(L"general-advanced");
     g_adv[PG_GENERAL] = false;
