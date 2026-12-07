@@ -1,0 +1,37 @@
+# build output
+*.exe
+*.pdb
+*.obj
+*.lib
+
+# runtime data created next to the exe
+lily.ini
+history.txt
+lily.log
+lily-token.txt
+api-token.txt
+lily_step_in.txt
+lily_step_out.txt
+cache/
+meetings/
+annotations/
+
+# neural engine files, fetched by fetch-neural.ps1
+sherpa/
+models/
+third_party/
+*.tar.bz2
+ffmpeg.exe
+
+# local test artifacts
+tts-test*.wav
+tts-test*.mp3
+*-out.txt
+*-err.txt
+debugfile*
+
+# editor and OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,3179 @@
+// Lily - lean local push-to-talk dictation for Windows.
+// Original clean-room implementation: Win32 global hotkey + SAPI dictation
+// grammar + clipboard paste. No bundled speech model, no runtime, no network.
+#define INITGUID
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <shellapi.h>
+#include <sapi.h>
+#include <objbase.h>
+#include <mmsystem.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include "sherpa/c-api.h"
+#include <string>
+#include <vector>
+#include <cwctype>
+#include <ctime>
+#include <algorithm>
+#include <map>
+#include <iostream>
+#include <fcntl.h>
+#include <io.h>
+
+static const wchar_t* kAppName   = L"Lily";
+static const wchar_t* kVersion   = L"0.3.0";
+static const wchar_t* kMainClass = L"LilyMainWindow";
+static const wchar_t* kOverClass = L"LilyOverlayWindow";
+
+// Window messages (kept clear of WM_USER tray range collision by using WM_APP)
+enum : UINT {
+    WM_TRAY         = WM_APP + 1,
+    WM_SAPI         = WM_APP + 2,   // SAPI reco notify; wParam=SPEI_*, lParam=result*
+    WM_START_LISTEN = WM_APP + 3,
+    WM_FINISH_LISTEN= WM_APP + 4,
+    WM_CANCEL_LISTEN= WM_APP + 5,
+    WM_REPASTE      = WM_APP + 6,
+    WM_MEETING_DONE = WM_APP + 7, // lParam = heap std::wstring* (md path), freed by handler
+    WM_MEETING_TOGGLE = WM_APP + 8,
+    WM_ANNOTATE_DONE = WM_APP + 9, // lParam = heap std::wstring* (md path)
+    WM_ANNOTATE_TOGGLE = WM_APP + 10,
+};
+enum : UINT_PTR {
+    IDT_FINISH   = 1001, // settle-delay before paste so trailing speech lands
+    IDT_RESTORE  = 1002, // clipboard restore delay
+    IDT_OVERLAY  = 1003, // recording-dot blink
+    IDT_TEST_END = 1004,
+};
+enum MenuId : UINT {
+    IDM_ENABLED = 2001, IDM_RESTORE_CLIP, IDM_OPEN_HISTORY, IDM_OPEN_CONFIG, IDM_EXIT,
+    IDM_TAP_MODE, IDM_REPASTE_LAST, IDM_COPY_LAST, IDM_HISTORY_VIEWER,
+    IDM_MEETING, IDM_ANNOTATE, IDM_OPEN_MAIN,
+};
+
+static HINSTANCE g_hInst = nullptr;
+static HWND g_hwnd = nullptr;
+static HWND g_overlay = nullptr;
+static HHOOK g_hook = nullptr;
+static NOTIFYICONDATAW g_nid = {};
+
+static ISpRecognizer*  g_rec  = nullptr;
+static ISpRecoContext* g_ctx  = nullptr;
+static ISpRecoGrammar* g_gram = nullptr;
+static std::wstring    g_recognizerId;
+
+static bool g_enabled   = true;
+static bool g_listening = false;
+static bool g_finishing = false; // released key, waiting for final reco events
+static bool g_testMode  = false;
+static bool g_transcribeMode = false;
+static std::wstring g_transcribePath;
+static ISpStream* g_fileStream = nullptr;
+static std::wstring g_decodeTemp; // ffmpeg temp wav owned by SAPI file mode
+static bool g_ctrlDown = false, g_altDown = false;
+static bool g_blinkOn   = true;
+static std::wstring g_buffer;     // finalized phrases for current utterance
+static std::wstring g_liveText;   // current hypothesis, shown on overlay
+static std::wstring g_overlayText; // when set, replaces the Listening title (meetings)
+static bool g_headless = false; // test modes: never show windows on the user's desktop
+static bool g_trayAdded = false;
+
+struct Config {
+    int  hotkeyVk       = VK_F9;
+    bool restoreClip    = true;
+    bool appendSpace    = true;
+    bool tapMode        = false; // false: hold-to-talk; true: tap once start, tap again stop
+    bool removeFillers  = true;
+    bool spokenPunct    = true;
+    bool smartCaps      = true;
+    int  settleMs       = 350;
+    std::wstring scriptCmd; // optional output step: command with %IN%/%OUT% (or stdin/stdout)
+    bool apiEnabled = true;
+    int  apiPort = 17890;
+    bool neuralEngine = false; // engine=neural -> sherpa-onnx Whisper instead of SAPI
+    std::wstring ffmpegPath; // empty = auto (next to exe, then PATH)
+    std::string neuralLanguage = "en";
+    int  neuralThreads = 2;
+    std::wstring neuralModelDir;
+    std::wstring exeDir, configPath, historyPath, logPath, replacementsPath, vocabPath, meetingsDir, apiTokenPath;
+    std::wstring annotationsDir, cacheDir;
+};
+static Config g_cfg;
+
+static std::wstring g_savedClip;
+static bool         g_hasSavedClip = false;
+static DWORD        g_clipSeqAfterPaste = 0;
+static std::wstring g_lastDictation;
+
+// ---------------------------------------------------------------- utilities
+static std::string Narrow(const std::wstring& w, UINT cp = CP_UTF8) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(cp, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(cp, 0, w.c_str(), (int)w.size(), s.data(), (int)s.size(), nullptr, nullptr);
+    return s;
+}
+static std::wstring Wide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+static void Log(const char* msg) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, g_cfg.logPath.c_str(), L"a") != 0 || !f) return;
+    time_t t = time(nullptr); struct tm tmv{};
+    localtime_s(&tmv, &t);
+    fprintf(f, "[%04d-%02d-%02d %02d:%02d:%02d] %s\n", tmv.tm_year+1900, tmv.tm_mon+1, tmv.tm_mday,
+            tmv.tm_hour, tmv.tm_min, tmv.tm_sec, msg);
+    fclose(f);
+}
+static void LogHr(const char* what, HRESULT hr) {
+    char buf[256];
+    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%s failed: 0x%08lX", what, (unsigned long)hr);
+    Log(buf);
+}
+static std::wstring ExeDir() {
+    wchar_t buf[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    std::wstring p(buf, n);
+    size_t pos = p.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? std::wstring(L".") : p.substr(0, pos);
+}
+static std::wstring TrimW(std::wstring s) {
+    while (!s.empty() && iswspace(s.front())) s.erase(s.begin());
+    while (!s.empty() && iswspace(s.back()))  s.pop_back();
+    return s;
+}
+static std::wstring Upper(std::wstring s) { for (auto& c : s) c = (wchar_t)towupper(c); return s; }
+static std::wstring LowerW(std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; }
+
+static std::wstring ReadTextFileUtf8(const std::wstring& path) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return {};
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return {}; }
+    std::string bytes((size_t)sz + 1, '\0');
+    size_t rd = fread(bytes.data(), 1, (size_t)sz, f);
+    fclose(f);
+    bytes.resize(rd);
+    if (bytes.size() >= 3 && (unsigned char)bytes[0] == 0xEF && (unsigned char)bytes[1] == 0xBB)
+        bytes.erase(0, 3);
+    return Wide(bytes);
+}
+static std::vector<std::wstring> SplitLines(const std::wstring& s) {
+    std::vector<std::wstring> out;
+    size_t i = 0;
+    while (i <= s.size()) {
+        size_t j = s.find(L'\n', i);
+        if (j == std::wstring::npos) j = s.size();
+        std::wstring line = s.substr(i, j - i);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        out.push_back(line);
+        if (j == s.size()) break;
+        i = j + 1;
+    }
+    return out;
+}
+// Case-insensitive phrase replace honouring word boundaries on alpha edges,
+// so "period" never mangles "periodically".
+static void ReplacePhraseInsensitive(std::wstring& text, const std::wstring& from,
+                                     const std::wstring& to) {
+    if (from.empty()) return;
+    std::wstring uf = Upper(from);
+    size_t pos = 0;
+    while (true) {
+        std::wstring ut = Upper(text);
+        size_t hit = ut.find(uf, pos);
+        if (hit == std::wstring::npos) break;
+        size_t after = hit + uf.size();
+        bool okBefore = (hit == 0) || !iswalpha(text[hit - 1]) || !iswalpha(uf.front());
+        bool okAfter  = (after >= text.size()) || !iswalpha(text[after]) || !iswalpha(uf.back());
+        if (okBefore && okAfter) {
+            text.replace(hit, uf.size(), to);
+            pos = hit + to.size();
+        } else pos = hit + 1;
+    }
+}
+static void ApplyReplacementFile(std::wstring& text, const std::wstring& path) {
+    if (path.empty()) return;
+    std::wstring content = ReadTextFileUtf8(path);
+    if (content.empty()) return;
+    std::vector<std::pair<std::wstring, std::wstring>> rules;
+    for (auto& line : SplitLines(content)) {
+        size_t eq = line.find(L"=>");
+        if (eq == std::wstring::npos) continue;
+        std::wstring from = TrimW(line.substr(0, eq));
+        std::wstring to = TrimW(line.substr(eq + 2));
+        if (!from.empty()) rules.emplace_back(from, to);
+    }
+    std::sort(rules.begin(), rules.end(),
+              [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    for (auto& r : rules) ReplacePhraseInsensitive(text, r.first, r.second);
+}
+static std::wstring ForegroundExeName() {
+    HWND hwnd = GetForegroundWindow();
+    if (!hwnd) return {};
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid) return {};
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return {};
+    wchar_t buf[MAX_PATH];
+    DWORD sz = MAX_PATH;
+    std::wstring out;
+    if (QueryFullProcessImageNameW(h, 0, buf, &sz)) {
+        std::wstring full(buf, sz);
+        size_t p = full.find_last_of(L"\\/");
+        out = (p == std::wstring::npos) ? full : full.substr(p + 1);
+    }
+    CloseHandle(h);
+    return out;
+}
+static std::wstring CleanupSpacing(std::wstring s) {
+    // collapse horizontal whitespace runs, drop space before punctuation
+    std::wstring out;
+    bool pendingSpace = false;
+    for (wchar_t c : s) {
+        if (c == L' ' || c == L'\t') { pendingSpace = true; continue; }
+        if (c == L'\n') { pendingSpace = false; out += c; continue; }
+        if (pendingSpace && !out.empty() && out.back() != L'\n') {
+            wchar_t puncts[] = L".,?!;:%)";
+            bool noSpace = wcschr(puncts, c) != nullptr || out.back() == L'(';
+            if (!noSpace) out += L' ';
+        }
+        pendingSpace = false;
+        out += c;
+    }
+    s = TrimW(out);
+    while (!s.empty() && (s.front() == L',' || s.front() == L'.' || s.front() == L';' ||
+                          s.front() == L':' || s.front() == L')'))
+        s.erase(s.begin());
+    return TrimW(s);
+}
+static std::wstring SmartCaps(std::wstring s) {
+    bool atStart = true;
+    for (size_t i = 0; i < s.size(); i++) {
+        wchar_t c = s[i];
+        bool wordStart = (i == 0) || iswspace(s[i - 1]);
+        // standalone "i" -> "I"
+        if (wordStart && (c == L'i' || c == L'I') &&
+            (i + 1 >= s.size() || !iswalpha(s[i + 1]))) {
+            s[i] = L'I';
+            c = L'I';
+        }
+        if (atStart && iswalpha(c)) { s[i] = (wchar_t)towupper(c); atStart = false; continue; }
+        if (c == L'\n') atStart = true;
+        else if ((c == L'.' || c == L'?' || c == L'!') && atStart == false) {
+            // sentence may continue after spaces; look ahead
+            size_t j = i + 1;
+            if (j < s.size() && (s[j] == L' ' || s[j] == L'\t')) atStart = true;
+            else if (j >= s.size()) atStart = true;
+        }
+    }
+    return s;
+}
+static std::wstring RunScriptStep(const std::wstring& text);
+static std::wstring ApplyPipeline(const std::wstring& input) {
+    std::wstring text = input;
+    ApplyReplacementFile(text, g_cfg.replacementsPath);
+    ApplyReplacementFile(text, g_cfg.vocabPath);
+    std::wstring fore = ForegroundExeName();
+    if (!fore.empty())
+        ApplyReplacementFile(text, g_cfg.exeDir + L"\\replacements-" + fore + L".txt");
+    if (g_cfg.spokenPunct) {
+        struct { const wchar_t* from; const wchar_t* to; } sp[] = {
+            {L" new paragraph", L"\n"}, {L" paragraph break", L"\n"}, {L" new line", L"\n"},
+            {L" question mark", L"? "}, {L" exclamation mark", L"! "}, {L" exclamation point", L"! "},
+            {L" full stop", L". "}, {L" period", L". "}, {L" comma", L", "},
+            {L" colon", L": "}, {L" semicolon", L"; "},
+            {L" open quote", L" \""}, {L" close quote", L"\""},
+            {L" open parenthesis", L" ("}, {L" close parenthesis", L")"},
+            {L" hyphen", L"-"}, {L" dash", L" - "},
+        };
+        for (auto& e : sp) ReplacePhraseInsensitive(text, e.from, e.to);
+    }
+    if (g_cfg.removeFillers) {
+        const wchar_t* fillers[] = {L"umm", L"uhm", L"erm", L"uh", L"um", L"er"};
+        for (auto* f : fillers) ReplacePhraseInsensitive(text, f, L"");
+    }
+    text = CleanupSpacing(text);
+    if (g_cfg.smartCaps) text = SmartCaps(text);
+    text = RunScriptStep(text);
+    return TrimW(text);
+}
+static std::wstring RunScriptStep(const std::wstring& text) {
+    if (g_cfg.scriptCmd.empty()) return text;
+    std::wstring inPath = g_cfg.exeDir + L"\\lily_step_in.txt";
+    std::wstring outPath = g_cfg.exeDir + L"\\lily_step_out.txt";
+    {
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, inPath.c_str(), L"wb") == 0 && f) {
+            std::string bytes = Narrow(text);
+            fwrite(bytes.c_str(), 1, bytes.size(), f);
+            fclose(f);
+        }
+    }
+    std::wstring cmd = g_cfg.scriptCmd;
+    auto subst = [&cmd](const wchar_t* token, const std::wstring& val) {
+        size_t p = 0;
+        while ((p = cmd.find(token, p)) != std::wstring::npos) {
+            cmd.replace(p, wcslen(token), val);
+            p += val.size();
+        }
+    };
+    bool templated = cmd.find(L"%IN%") != std::wstring::npos;
+    subst(L"%IN%", inPath);
+    subst(L"%OUT%", outPath);
+    if (!templated)
+        cmd += L" <\"" + inPath + L"\" >\"" + outPath + L"\"";
+    int rc = _wsystem(cmd.c_str());
+    if (rc != 0) { Log("script output step failed"); return text; }
+    std::wstring out = TrimW(ReadTextFileUtf8(outPath));
+    return out.empty() ? text : out;
+}
+
+// config --------------------------------------------------------------------
+static int ParseHotkey(const std::string& s0) {
+    std::wstring s = Upper(TrimW(Wide(s0)));
+    if (s.empty()) return VK_F9;
+    bool numeric = true;
+    for (wchar_t c : s) if (!iswdigit(c)) numeric = false;
+    if (numeric) return _wtoi(s.c_str());
+    if (s.size() >= 2 && s[0] == L'F') {
+        int n = _wtoi(s.c_str() + 1);
+        if (n >= 1 && n <= 12) return VK_F1 + n - 1;
+    }
+    struct { const wchar_t* name; int vk; } map[] = {
+        {L"SPACE", VK_SPACE}, {L"CAPSLOCK", VK_CAPITAL}, {L"RCONTROL", VK_RCONTROL},
+        {L"LCONTROL", VK_LCONTROL}, {L"INSERT", VK_INSERT}, {L"DELETE", VK_DELETE},
+        {L"HOME", VK_HOME}, {L"END", VK_END}, {L"PAGEUP", VK_PRIOR}, {L"PAGEDOWN", VK_NEXT},
+        {L"PAUSE", VK_PAUSE}, {L"SCROLLLOCK", VK_SCROLL},
+    };
+    for (auto& e : map) if (s == e.name) return e.vk;
+    if (s.size() == 1) return (int)s[0];
+    return VK_F9;
+}
+static void LoadConfig() {
+    g_cfg.exeDir      = ExeDir();
+    g_cfg.configPath  = g_cfg.exeDir + L"\\lily.ini";
+    g_cfg.historyPath = g_cfg.exeDir + L"\\history.txt";
+    g_cfg.logPath     = g_cfg.exeDir + L"\\lily.log";
+    g_cfg.replacementsPath = g_cfg.exeDir + L"\\replacements.txt";
+    g_cfg.vocabPath        = g_cfg.exeDir + L"\\vocabulary.txt";
+    g_cfg.meetingsDir      = g_cfg.exeDir + L"\\meetings";
+    g_cfg.annotationsDir   = g_cfg.exeDir + L"\\annotations";
+    g_cfg.cacheDir         = g_cfg.exeDir + L"\\cache";
+    g_cfg.apiTokenPath     = g_cfg.exeDir + L"\\lily-token.txt";
+    g_cfg.neuralModelDir   = g_cfg.exeDir + L"\\models\\sherpa-whisper-tiny.en";
+
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, g_cfg.configPath.c_str(), L"r") != 0 || !f) {
+        // first run: drop a self-documenting default config
+        FILE* o = nullptr;
+        if (_wfopen_s(&o, g_cfg.configPath.c_str(), L"w") == 0 && o) {
+            fprintf(o,
+                "; Lily config - edit and restart Lily to apply.\n"
+                "; hotkey: F1-F12, SPACE, RCONTROL, LCONTROL, CAPSLOCK, or a plain key. Default: F9 (hold to talk)\n"
+                "hotkey=F9\n"
+                "; restore what was on the clipboard before dictating pasted\n"
+                "restore_clipboard=1\n"
+                "; add one trailing space after each dictation\n"
+                "append_space=1\n"
+                "; ms to wait after you release the key for the last words to arrive\n"
+                "settle_ms=350\n"
+                "; mode: hold (default) or tap (press once to start, again to stop)\n"
+                "mode=hold\n"
+                "; output pipeline: spoken punctuation ('period', 'comma', 'new line'...),\n"
+                "; filler removal (um/uh), sentence capitalization\n"
+                "spoken_punctuation=1\n"
+                "remove_fillers=1\n"
+                "smart_capitalize=1\n"
+                "; optional script step: command with %%IN%%/%%OUT%% placeholders, or a plain\n"
+                "; command that reads stdin and writes stdout. Example:\n"
+                "; script=python myscript.py %%IN%% %%OUT%%\n"
+                "; script=\n"
+                "; engine: sapi (default, ~5 MB) or neural (sherpa-onnx Whisper in\n"
+                "; models\\sherpa-whisper-tiny.en;\n"
+                "; heavier RAM, far better accuracy/languages)\n"
+                "engine=sapi\n"
+                "; neural_threads=2\n"
+                "; neural_language=en\n"
+                "; local API: authenticated HTTP on 127.0.0.1 (token in lily-token.txt)\n"
+                "api_enabled=1\n"
+                "api_port=17890\n"
+                "; ffmpeg for non-WAV transcription (empty = ffmpeg.exe next to this\n"
+                "; exe, then PATH). Meeting toggle is Ctrl+Alt+M, annotate is Ctrl+Alt+A\n"
+                "; ffmpeg_path=\n"
+                "; Word replacements live in replacements.txt ('from => to' per line),\n"
+                "; corrections in vocabulary.txt, per-app rules in replacements-<app>.exe.txt\n");
+            fclose(o);
+        }
+        return;
+    }
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        std::string s(line);
+        size_t eq = s.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = s.substr(0, eq), val = s.substr(eq + 1);
+        while (!key.empty() && isspace((unsigned char)key.back())) key.pop_back();
+        size_t b = val.find_first_not_of(" \t\r\n");
+        if (b == std::string::npos) continue;
+        val = val.substr(b);
+        while (!val.empty() && isspace((unsigned char)val.back())) val.pop_back();
+        if      (key == "hotkey")           g_cfg.hotkeyVk   = ParseHotkey(val);
+        else if (key == "restore_clipboard") g_cfg.restoreClip = (val == "1");
+        else if (key == "append_space")      g_cfg.appendSpace = (val == "1");
+        else if (key == "settle_ms")         g_cfg.settleMs    = atoi(val.c_str());
+        else if (key == "mode")              g_cfg.tapMode     = (val == "tap");
+        else if (key == "spoken_punctuation") g_cfg.spokenPunct = (val == "1");
+        else if (key == "remove_fillers")    g_cfg.removeFillers = (val == "1");
+        else if (key == "smart_capitalize")  g_cfg.smartCaps   = (val == "1");
+        else if (key == "script")            g_cfg.scriptCmd   = Wide(val);
+        else if (key == "api_enabled")       g_cfg.apiEnabled  = (val == "1");
+        else if (key == "api_port")          g_cfg.apiPort     = atoi(val.c_str());
+        else if (key == "engine")            g_cfg.neuralEngine = (val == "neural");
+        else if (key == "neural_model_dir")  g_cfg.neuralModelDir = Wide(val);
+        else if (key == "neural_threads")    g_cfg.neuralThreads = atoi(val.c_str());
+        else if (key == "neural_language")   g_cfg.neuralLanguage = val;
+        else if (key == "ffmpeg_path")       g_cfg.ffmpegPath   = Wide(val);
+    }
+    fclose(f);
+    if (g_cfg.settleMs < 0) g_cfg.settleMs = 0;
+    if (g_cfg.settleMs > 5000) g_cfg.settleMs = 5000;
+    if (g_cfg.apiPort < 1024 || g_cfg.apiPort > 65535) g_cfg.apiPort = 17890;
+}
+
+// history -------------------------------------------------------------------
+static void AppendHistory(const std::wstring& text) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, g_cfg.historyPath.c_str(), L"a") != 0 || !f) return;
+    time_t t = time(nullptr); struct tm tmv{};
+    localtime_s(&tmv, &t);
+    fprintf(f, "[%04d-%02d-%02d %02d:%02d:%02d] %s\n", tmv.tm_year+1900, tmv.tm_mon+1, tmv.tm_mday,
+            tmv.tm_hour, tmv.tm_min, tmv.tm_sec, Narrow(text).c_str());
+    fclose(f);
+}
+
+// clipboard + paste ----------------------------------------------------------
+static bool ReadClipboardText(std::wstring& out) {
+    if (!OpenClipboard(g_hwnd)) return false;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    bool ok = false;
+    if (h) {
+        const wchar_t* p = (const wchar_t*)GlobalLock(h);
+        if (p) { out = p; ok = true; GlobalUnlock(h); }
+    }
+    CloseClipboard();
+    return ok;
+}
+static bool WriteClipboardText(const std::wstring& text) {
+    if (!OpenClipboard(g_hwnd)) return false;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!h) { CloseClipboard(); return false; }
+    wchar_t* p = (wchar_t*)GlobalLock(h);
+    memcpy(p, text.c_str(), bytes);
+    GlobalUnlock(h);
+    bool ok = SetClipboardData(CF_UNICODETEXT, h) != nullptr;
+    if (!ok) GlobalFree(h);
+    CloseClipboard();
+    return ok;
+}
+static void SendCtrlV() {
+    INPUT in[4] = {};
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_CONTROL;
+    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = 'V';
+    in[2].type = INPUT_KEYBOARD; in[2].ki.wVk = 'V'; in[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    in[3].type = INPUT_KEYBOARD; in[3].ki.wVk = VK_CONTROL; in[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(4, in, sizeof(INPUT));
+}
+static void PasteText(const std::wstring& text) {
+    g_hasSavedClip = false;
+    if (g_cfg.restoreClip) {
+        g_hasSavedClip = ReadClipboardText(g_savedClip);
+    }
+    if (!WriteClipboardText(text)) { Log("clipboard write failed"); return; }
+    g_clipSeqAfterPaste = GetClipboardSequenceNumber();
+    SendCtrlV();
+    if (g_cfg.restoreClip && g_hasSavedClip)
+        SetTimer(g_hwnd, IDT_RESTORE, 600, nullptr);
+}
+
+// overlay pill ----------------------------------------------------------------
+static void LayoutOverlay() {
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int w = 340, h = 72;
+    int x = wa.left + ((wa.right - wa.left) - w) / 2;
+    int y = wa.bottom - h - 28;
+    SetWindowPos(g_overlay, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+}
+static void ShowOverlay(bool show) {
+    if (g_headless || !g_overlay) return;
+    if (show) { LayoutOverlay(); ShowWindow(g_overlay, SW_SHOWNOACTIVATE); }
+    else ShowWindow(g_overlay, SW_HIDE);
+}
+static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        HRGN r = CreateRoundRectRgn(0, 0, 341, 73, 26, 26);
+        SetWindowRgn(hwnd, r, TRUE);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(0x1B, 0x1B, 0x22));
+        HRGN fillRgn = CreateRoundRectRgn(0, 0, rc.right, rc.bottom, 26, 26);
+        FillRgn(hdc, fillRgn, bg);
+        DeleteObject(fillRgn);
+        DeleteObject(bg);
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x3A, 0x3A, 0x44));
+        HBRUSH frame = (HBRUSH)GetStockObject(NULL_BRUSH);
+        HGDIOBJ op = SelectObject(hdc, pen); HGDIOBJ ob = SelectObject(hdc, frame);
+        RoundRect(hdc, 0, 0, rc.right, rc.bottom, 26, 26);
+        SelectObject(hdc, op); SelectObject(hdc, ob); DeleteObject(pen);
+        // recording dot
+        HBRUSH dot = CreateSolidBrush(g_blinkOn ? RGB(0xFF, 0x45, 0x3D) : RGB(0x7A, 0x28, 0x24));
+        HGDIOBJ od = SelectObject(hdc, dot);
+        Ellipse(hdc, 20, 27, 38, 45);
+        SelectObject(hdc, od); DeleteObject(dot);
+        HFONT font = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                 DEFAULT_PITCH, L"Segoe UI");
+        HFONT small = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                  DEFAULT_PITCH, L"Segoe UI");
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(0xF2, 0xF2, 0xF5));
+        RECT tr{52, 10, rc.right - 14, 34};
+        DrawTextW(hdc, !g_overlayText.empty() ? g_overlayText.c_str()
+                                              : (g_cfg.tapMode ? L"Listening - tap hotkey to stop" : L"Listening"),
+                  -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, small);
+        SetTextColor(hdc, RGB(0x9A, 0x9A, 0xA5));
+        RECT tr2{52, 36, rc.right - 14, 60};
+        const wchar_t* live = g_liveText.empty() ? L"(speak now)" : g_liveText.c_str();
+        DrawTextW(hdc, live, -1, &tr2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DeleteObject(font); DeleteObject(small);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// SAPI ------------------------------------------------------------------------
+static void ReleaseSapi() {
+    if (g_gram) { g_gram->Release(); g_gram = nullptr; }
+    if (g_ctx)  { g_ctx->Release();  g_ctx = nullptr; }
+    if (g_rec)  { g_rec->Release();  g_rec = nullptr; }
+    if (g_fileStream) { g_fileStream->Release(); g_fileStream = nullptr; }
+    if (!g_decodeTemp.empty()) { DeleteFileW(g_decodeTemp.c_str()); g_decodeTemp.clear(); }
+}
+static bool DecodeToWav16k(const std::wstring& input, std::wstring& wavPath, std::wstring& tempPath);
+static bool InitSapi() {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) { LogHr("CoInitializeEx", hr); return false; }
+
+    hr = CoCreateInstance(CLSID_SpInprocRecognizer, nullptr, CLSCTX_ALL, IID_ISpRecognizer, (void**)&g_rec);
+    if (FAILED(hr)) { LogHr("create recognizer", hr); return false; }
+
+    // A fresh in-proc recognizer binds the system-default engine; read its
+    // token id back for logging / --check.
+    {
+        ISpObjectToken* tok = nullptr;
+        if (SUCCEEDED(g_rec->GetRecognizer(&tok)) && tok) {
+            g_rec->SetRecognizer(tok);
+            LPWSTR id = nullptr;
+            if (SUCCEEDED(tok->GetId(&id)) && id) { g_recognizerId = id; CoTaskMemFree(id); }
+            tok->Release();
+        }
+    }
+
+    if (g_transcribeMode) {
+        // File input for --transcribe: SpFileStream over the target audio file.
+        hr = CoCreateInstance(CLSID_SpStream, nullptr, CLSCTX_ALL, IID_ISpStream, (void**)&g_fileStream);
+        if (FAILED(hr)) { LogHr("create SpFileStream", hr); return false; }
+        {
+            std::wstring wavPath, tempPath;
+            if (!DecodeToWav16k(g_transcribePath, wavPath, tempPath)) return false;
+            g_decodeTemp = tempPath;
+            hr = g_fileStream->BindToFile(wavPath.c_str(), SPFM_OPEN_READONLY, nullptr, nullptr, SPFEI_ALL_EVENTS);
+        }
+        if (FAILED(hr)) { LogHr("SpFileStream.Open", hr); return false; }
+        hr = g_rec->SetInput(g_fileStream, TRUE);
+        if (FAILED(hr)) { LogHr("SetInput(file)", hr); return false; }
+    } else {
+        hr = g_rec->SetInput(nullptr, TRUE); // default microphone
+        if (FAILED(hr)) { LogHr("SetInput(default mic)", hr); return false; }
+    }
+
+    hr = g_rec->CreateRecoContext(&g_ctx);
+    if (FAILED(hr)) { LogHr("CreateRecoContext", hr); return false; }
+
+    hr = g_ctx->SetNotifyWindowMessage(g_hwnd, WM_SAPI, 0, 0);
+    if (FAILED(hr)) LogHr("SetNotifyWindowMessage", hr);
+    ULONGLONG interest = SPFEI(SPEI_RECOGNITION) | SPFEI(SPEI_FALSE_RECOGNITION) | SPFEI(SPEI_HYPOTHESIS);
+    hr = g_ctx->SetInterest(interest, interest);
+    if (FAILED(hr)) LogHr("SetInterest", hr);
+    if (g_transcribeMode) {
+        // End-of-input signalling for file streams; failure here is not fatal
+        // because the safety timer in --transcribe mode still bounds the run.
+        ULONGLONG endInterest = interest | SPFEI(SPEI_END_SR_STREAM);
+        hr = g_ctx->SetInterest(endInterest, endInterest);
+        if (FAILED(hr)) LogHr("SetInterest(end-of-stream)", hr);
+    }
+
+    hr = g_ctx->CreateGrammar(1, &g_gram);
+    if (FAILED(hr)) { LogHr("CreateGrammar", hr); return false; }
+    hr = g_gram->LoadDictation(nullptr, SPLO_STATIC);
+    if (FAILED(hr)) { LogHr("LoadDictation", hr); return false; }
+    hr = g_gram->SetGrammarState(SPGS_ENABLED);
+    if (FAILED(hr)) LogHr("SetGrammarState", hr);
+    // Dictation grammars activate via SetDictationState, not SetGrammarState.
+    hr = g_gram->SetDictationState(SPRS_ACTIVE);
+    if (FAILED(hr)) LogHr("SetDictationState", hr);
+
+    // NOTE: no SetRecoState(INACTIVE) here - cycling it before ACTIVE makes
+    // the engine treat file input as ended after the first segment.
+    {
+        char buf[512];
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "SAPI ready, recognizer=%s",
+                    Narrow(g_recognizerId).c_str());
+        Log(buf);
+    }
+    return true;
+}
+static std::wstring ResultText(ISpRecoResult* res) {
+    LPWSTR txt = nullptr;
+    if (FAILED(res->GetText(0, SP_GETWHOLEPHRASE, TRUE, &txt, nullptr)) || !txt) return {};
+    std::wstring out = txt;
+    CoTaskMemFree(txt);
+    return TrimW(out);
+}
+
+// neural backend (sherpa-onnx Whisper, loaded dynamically) ----------------------
+struct SherpaApi {
+    HMODULE dll = nullptr;
+    decltype(&SherpaOnnxCreateOfflineRecognizer) create = nullptr;
+    decltype(&SherpaOnnxDestroyOfflineRecognizer) destroyRec = nullptr;
+    decltype(&SherpaOnnxCreateOfflineStream) createStream = nullptr;
+    decltype(&SherpaOnnxDestroyOfflineStream) destroyStream = nullptr;
+    decltype(&SherpaOnnxAcceptWaveformOffline) accept = nullptr;
+    decltype(&SherpaOnnxDecodeOfflineStream) decode = nullptr;
+    decltype(&SherpaOnnxGetOfflineStreamResult) getResult = nullptr;
+    decltype(&SherpaOnnxDestroyOfflineRecognizerResult) destroyResult = nullptr;
+};
+static SherpaApi g_sherpa;
+static const SherpaOnnxOfflineRecognizer* g_neuralRec = nullptr;
+static bool g_neuralTried = false;
+static bool g_neuralListening = false;
+static bool EnsureNeural() {
+    if (g_neuralRec) return true;
+    if (g_neuralTried) return false;
+    g_neuralTried = true;
+    std::wstring sherpaDir = g_cfg.exeDir + L"\\sherpa";
+    SetDllDirectoryW(sherpaDir.c_str());
+    std::wstring dllPath = sherpaDir + L"\\sherpa-onnx-c-api.dll";
+    g_sherpa.dll = LoadLibraryW(dllPath.c_str());
+    if (!g_sherpa.dll) { Log("neural: sherpa-onnx-c-api.dll not found/loadable"); return false; }
+    auto proc = [&](const char* name) -> FARPROC { return GetProcAddress(g_sherpa.dll, name); };
+    g_sherpa.create = (decltype(&SherpaOnnxCreateOfflineRecognizer))proc("SherpaOnnxCreateOfflineRecognizer");
+    g_sherpa.destroyRec = (decltype(&SherpaOnnxDestroyOfflineRecognizer))proc("SherpaOnnxDestroyOfflineRecognizer");
+    g_sherpa.createStream = (decltype(&SherpaOnnxCreateOfflineStream))proc("SherpaOnnxCreateOfflineStream");
+    g_sherpa.destroyStream = (decltype(&SherpaOnnxDestroyOfflineStream))proc("SherpaOnnxDestroyOfflineStream");
+    g_sherpa.accept = (decltype(&SherpaOnnxAcceptWaveformOffline))proc("SherpaOnnxAcceptWaveformOffline");
+    g_sherpa.decode = (decltype(&SherpaOnnxDecodeOfflineStream))proc("SherpaOnnxDecodeOfflineStream");
+    g_sherpa.getResult = (decltype(&SherpaOnnxGetOfflineStreamResult))proc("SherpaOnnxGetOfflineStreamResult");
+    g_sherpa.destroyResult = (decltype(&SherpaOnnxDestroyOfflineRecognizerResult))proc("SherpaOnnxDestroyOfflineRecognizerResult");
+    if (!g_sherpa.create || !g_sherpa.createStream || !g_sherpa.accept || !g_sherpa.decode || !g_sherpa.getResult) {
+        Log("neural: sherpa-onnx exports missing");
+        return false;
+    }
+    static std::string sEnc, sDec, sTok;
+    sEnc = Narrow(g_cfg.neuralModelDir + L"\\tiny.en-encoder.int8.onnx");
+    sDec = Narrow(g_cfg.neuralModelDir + L"\\tiny.en-decoder.int8.onnx");
+    sTok = Narrow(g_cfg.neuralModelDir + L"\\tiny.en-tokens.txt");
+    SherpaOnnxOfflineRecognizerConfig cfg{};
+    cfg.feat_config.sample_rate = 16000;
+    cfg.feat_config.feature_dim = 80;
+    cfg.model_config.whisper.encoder = sEnc.c_str();
+    cfg.model_config.whisper.decoder = sDec.c_str();
+    cfg.model_config.whisper.language = g_cfg.neuralLanguage.c_str();
+    cfg.model_config.whisper.task = "transcribe";
+    cfg.model_config.whisper.tail_paddings = 0;
+    cfg.model_config.tokens = sTok.c_str();
+    cfg.model_config.num_threads = g_cfg.neuralThreads > 0 ? g_cfg.neuralThreads : 2;
+    cfg.model_config.debug = 0;
+    cfg.model_config.provider = "cpu";
+    cfg.model_config.model_type = "";
+    cfg.model_config.modeling_unit = "";
+    cfg.model_config.bpe_vocab = "";
+    cfg.decoding_method = "greedy_search";
+    cfg.max_active_paths = 4;
+    g_neuralRec = g_sherpa.create(&cfg);
+    if (!g_neuralRec) { Log("neural: SherpaOnnxCreateOfflineRecognizer failed (check model files)"); return false; }
+    Log("neural backend ready (sherpa-onnx whisper)");
+    return true;
+}
+static std::wstring NeuralTranscribeSamples(const std::vector<float>& samples) {
+    if (samples.empty() || !EnsureNeural()) return {};
+    const SherpaOnnxOfflineStream* stream = g_sherpa.createStream(g_neuralRec);
+    if (!stream) return {};
+    g_sherpa.accept(stream, 16000, samples.data(), (int32_t)samples.size());
+    g_sherpa.decode(g_neuralRec, stream);
+    const SherpaOnnxOfflineRecognizerResult* res = g_sherpa.getResult(stream);
+    std::wstring text;
+    if (res && res->text) text = Wide(std::string(res->text));
+    if (res && g_sherpa.destroyResult) g_sherpa.destroyResult(res);
+    if (g_sherpa.destroyStream) g_sherpa.destroyStream(stream);
+    return TrimW(text);
+}
+static bool ReadWav16k(const std::wstring& path, std::vector<float>& out) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return false;
+    std::vector<unsigned char> bytes;
+    unsigned char chunk[65536];
+    size_t n = 0;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) bytes.insert(bytes.end(), chunk, chunk + n);
+    fclose(f);
+    auto u16 = [&bytes](size_t p) -> unsigned { return bytes[p] | (bytes[p + 1] << 8); };
+    auto u32 = [&bytes](size_t p) -> unsigned {
+        return bytes[p] | (bytes[p + 1] << 8) | (bytes[p + 2] << 16) | ((unsigned)bytes[p + 3] << 24);
+    };
+    if (bytes.size() < 44 || memcmp(bytes.data(), "RIFF", 4) != 0 || memcmp(bytes.data() + 8, "WAVE", 4) != 0)
+        return false;
+    unsigned fmtTag = 0, channels = 0, rate = 0, bits = 0;
+    size_t dataPos = 0, dataSize = 0;
+    for (size_t p = 12; p + 8 <= bytes.size();) {
+        unsigned sz = u32(p + 4);
+        if (memcmp(bytes.data() + p, "fmt ", 4) == 0 && sz >= 16) {
+            fmtTag = u16(p + 8); channels = u16(p + 10); rate = u32(p + 12); bits = u16(p + 22);
+        } else if (memcmp(bytes.data() + p, "data", 4) == 0) {
+            dataPos = p + 8;
+            dataSize = std::min<size_t>(sz, bytes.size() > dataPos ? bytes.size() - dataPos : 0);
+            break;
+        }
+        p += 8 + sz + (sz & 1);
+    }
+    if (!dataPos || !channels || !rate || !bits) return false;
+    size_t frameBytes = channels * (bits / 8);
+    if (!frameBytes || (fmtTag != 1 && fmtTag != 3)) return false;
+    size_t frames = dataSize / frameBytes;
+    std::vector<float> mono;
+    mono.reserve(frames);
+    for (size_t i = 0; i < frames; i++) {
+        size_t base = dataPos + i * frameBytes;
+        double sum = 0;
+        for (unsigned ch = 0; ch < channels; ch++) {
+            size_t at = base + ch * (bits / 8);
+            double v = 0;
+            if (fmtTag == 3 && bits == 32) {
+                float fv; memcpy(&fv, bytes.data() + at, 4); v = fv;
+            } else if (bits == 16) {
+                int16_t s; memcpy(&s, bytes.data() + at, 2); v = s / 32768.0;
+            } else if (bits == 8) {
+                v = (bytes[at] - 128) / 128.0;
+            } else if (bits == 24) {
+                int32_t s = bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16);
+                if (s & 0x800000) s -= 0x1000000;
+                v = s / 8388608.0;
+            } else if (bits == 32) {
+                int32_t s; memcpy(&s, bytes.data() + at, 4); v = s / 2147483648.0;
+            }
+            sum += v;
+        }
+        mono.push_back((float)(sum / channels));
+    }
+    if (rate == 16000) { out = mono; return true; }
+    size_t outLen = (size_t)((double)mono.size() * 16000.0 / rate);
+    out.resize(outLen);
+    for (size_t i = 0; i < outLen; i++) {
+        double src = (double)i * rate / 16000.0;
+        size_t lo = (size_t)src;
+        size_t hi = std::min(lo + 1, mono.size() - 1);
+        double frac = src - lo;
+        out[i] = (float)(mono[lo] * (1 - frac) + mono[hi] * frac);
+    }
+    return true;
+}
+static std::wstring NeuralTranscribeFile(const std::wstring& path);
+static std::wstring NeuralTranscribeWav(const std::wstring& path) {
+    std::vector<float> samples;
+    if (!ReadWav16k(path, samples)) return {};
+    return NeuralTranscribeSamples(samples);
+}
+// ffmpeg decode + wav writer + self-transcription ------------------------------
+static bool FileExistsW(const std::wstring& p) {
+    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+static bool EndsWithLower(const std::wstring& s, const wchar_t* suffix) {
+    std::wstring low = LowerW(s);
+    size_t n = wcslen(suffix);
+    return low.size() >= n && low.compare(low.size() - n, n, suffix) == 0;
+}
+static void EnsureDir(const std::wstring& p) { CreateDirectoryW(p.c_str(), nullptr); }
+static std::wstring FindFfmpeg() {
+    if (!g_cfg.ffmpegPath.empty()) return g_cfg.ffmpegPath;
+    std::wstring beside = g_cfg.exeDir + L"\\ffmpeg.exe";
+    if (FileExistsW(beside)) return beside;
+    wchar_t buf[32768];
+    DWORD n = GetEnvironmentVariableW(L"PATH", buf, 32768);
+    if (n > 0 && n < sizeof(buf) / sizeof(wchar_t)) {
+        std::wstring path(buf, n);
+        size_t i = 0;
+        while (i <= path.size()) {
+            size_t j = path.find(L';', i);
+            if (j == std::wstring::npos) j = path.size();
+            std::wstring dir = path.substr(i, j - i);
+            if (!dir.empty() && FileExistsW(dir + L"\\ffmpeg.exe")) return dir + L"\\ffmpeg.exe";
+            if (j == path.size()) break;
+            i = j + 1;
+        }
+    }
+    return L"ffmpeg"; // let CreateProcess search PATH
+}
+// Returns true and sets wavPath (temp file in cache\ when decoding; tempPath
+// then holds the file to delete after use).
+static bool DecodeToWav16k(const std::wstring& input, std::wstring& wavPath, std::wstring& tempPath) {
+    wavPath.clear(); tempPath.clear();
+    if (EndsWithLower(input, L".wav")) { wavPath = input; return true; }
+    EnsureDir(g_cfg.cacheDir);
+    wchar_t name[128];
+    _snwprintf_s(name, 128, _TRUNCATE, L"decode-%lu-%llu.wav",
+                (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+    tempPath = g_cfg.cacheDir + L"\\" + name;
+    std::wstring ff = FindFfmpeg();
+    std::wstring cmd = L"\"" + ff + L"\" -v error -y -i \"" + input +
+                       L"\" -vn -ac 1 -ar 16000 -f wav \"" + tempPath + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) {
+        Log("ffmpeg launch failed (is ffmpeg installed?)");
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (exitCode != 0 || !FileExistsW(tempPath)) {
+        Log("ffmpeg decode failed");
+        DeleteFileW(tempPath.c_str());
+        tempPath.clear();
+        return false;
+    }
+    wavPath = tempPath;
+    return true;
+}
+static bool WriteWav16k(const std::wstring& path, const std::vector<float>& samples) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) return false;
+    uint32_t dataBytes = (uint32_t)(samples.size() * 2);
+    struct { char riff[4]; uint32_t size; char wave[4]; char fmt[4]; uint32_t fmtSize;
+             uint16_t tag, channels; uint32_t rate, byteRate; uint16_t blockAlign, bits;
+             char data[4]; uint32_t dataSize; } hdr{};
+    memcpy(hdr.riff, "RIFF", 4); memcpy(hdr.wave, "WAVE", 4);
+    memcpy(hdr.fmt, "fmt ", 4); memcpy(hdr.data, "data", 4);
+    hdr.size = 36 + dataBytes;
+    hdr.fmtSize = 16; hdr.tag = 1; hdr.channels = 1; hdr.rate = 16000;
+    hdr.byteRate = 32000; hdr.blockAlign = 2; hdr.bits = 16; hdr.dataSize = dataBytes;
+    fwrite(&hdr, 1, sizeof(hdr), f);
+    for (float s : samples) {
+        float c = s < -1.0f ? -1.0f : (s > 1.0f ? 1.0f : s);
+        int16_t v = (int16_t)(c * 32767.0f);
+        fwrite(&v, 2, 1, f);
+    }
+    fclose(f);
+    return true;
+}
+// Transcribe a wav by running our own CLI in a child process and capturing
+// stdout. Used by the meeting/annotate workers so transcription never has
+// to fight the live recognizer in this process.
+static bool TranscribeViaSelf(const std::wstring& wavPath, bool neural, std::wstring& outText) {
+    outText.clear();
+    wchar_t exeBuf[MAX_PATH];
+    DWORD en = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+    std::wstring exe(exeBuf, en);
+    std::wstring flag = neural ? L"--transcribe-neural" : L"--transcribe";
+    std::wstring cmd = L"\"" + exe + L"\" " + flag + L" \"" + wavPath + L"\"";
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return false;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                             nullptr, nullptr, &si, &pi);
+    CloseHandle(hWrite);
+    if (!ok) { CloseHandle(hRead); return false; }
+    std::string bytes;
+    char buf[8192];
+    DWORD got = 0;
+    while (ReadFile(hRead, buf, sizeof(buf), &got, nullptr) && got > 0)
+        bytes.append(buf, buf + got);
+    CloseHandle(hRead);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    outText = TrimW(Wide(bytes));
+    return exitCode == 0;
+}
+
+static std::wstring NeuralTranscribeFile(const std::wstring& path) {
+    std::wstring wavPath, tempPath;
+    if (!DecodeToWav16k(path, wavPath, tempPath)) return {};
+    std::wstring text = NeuralTranscribeWav(wavPath);
+    if (!tempPath.empty()) DeleteFileW(tempPath.c_str());
+    return text;
+}
+
+// waveIn mic capture for neural push-to-talk (16 kHz mono s16)
+static HWAVEIN g_waveIn = nullptr;
+static volatile LONG g_waveClosing = 0;
+static std::vector<int16_t> g_pcm;
+static CRITICAL_SECTION g_pcmCs;
+static bool g_pcmCsReady = false;
+struct CaptureBuf { WAVEHDR hdr{}; std::vector<char> data; };
+static std::vector<CaptureBuf*> g_waveBufs;
+static void CALLBACK WaveInProc(HWAVEIN, UINT msg, DWORD_PTR, DWORD_PTR p1, DWORD_PTR, DWORD_PTR) {
+    if (msg != WIM_DATA) return;
+    auto* h = (WAVEHDR*)p1;
+    EnterCriticalSection(&g_pcmCs);
+    const int16_t* s = (const int16_t*)h->lpData;
+    g_pcm.insert(g_pcm.end(), s, s + h->dwBytesRecorded / 2);
+    LeaveCriticalSection(&g_pcmCs);
+    // During stop/reset the driver is waiting for this callback to return.
+    // Re-queueing the buffer from inside the callback deadlocks that stop.
+    if (g_waveIn && InterlockedCompareExchange(&g_waveClosing, 1, 1) == 0)
+        waveInAddBuffer(g_waveIn, h, sizeof(WAVEHDR));
+}
+static bool StartWaveCapture() {
+    InterlockedExchange(&g_waveClosing, 0);
+    if (!g_pcmCsReady) { InitializeCriticalSection(&g_pcmCs); g_pcmCsReady = true; }
+    EnterCriticalSection(&g_pcmCs);
+    g_pcm.clear();
+    LeaveCriticalSection(&g_pcmCs);
+    WAVEFORMATEX fmt{};
+    fmt.wFormatTag = WAVE_FORMAT_PCM;
+    fmt.nChannels = 1;
+    fmt.nSamplesPerSec = 16000;
+    fmt.wBitsPerSample = 16;
+    fmt.nBlockAlign = 2;
+    fmt.nAvgBytesPerSec = 32000;
+    if (waveInOpen(&g_waveIn, WAVE_MAPPER, &fmt, (DWORD_PTR)&WaveInProc, 0, CALLBACK_FUNCTION) != MMSYSERR_NOERROR) {
+        Log("waveInOpen failed");
+        g_waveIn = nullptr;
+        return false;
+    }
+    for (int i = 0; i < 8; i++) {
+        auto* b = new CaptureBuf();
+        b->data.resize(64000);
+        ZeroMemory(&b->hdr, sizeof(b->hdr));
+        b->hdr.lpData = b->data.data();
+        b->hdr.dwBufferLength = (DWORD)b->data.size();
+        waveInPrepareHeader(g_waveIn, &b->hdr, sizeof(WAVEHDR));
+        waveInAddBuffer(g_waveIn, &b->hdr, sizeof(WAVEHDR));
+        g_waveBufs.push_back(b);
+    }
+    if (waveInStart(g_waveIn) != MMSYSERR_NOERROR) {
+        Log("waveInStart failed");
+        waveInClose(g_waveIn);
+        g_waveIn = nullptr;
+        return false;
+    }
+    return true;
+}
+static void StopWaveCapture(std::vector<float>& out) {
+    out.clear();
+    InterlockedExchange(&g_waveClosing, 1);
+    if (g_waveIn) {
+        waveInStop(g_waveIn);
+        waveInReset(g_waveIn);
+        for (auto* b : g_waveBufs) {
+            waveInUnprepareHeader(g_waveIn, &b->hdr, sizeof(WAVEHDR));
+            delete b;
+        }
+        g_waveBufs.clear();
+        waveInClose(g_waveIn);
+        g_waveIn = nullptr;
+    }
+    if (!g_pcmCsReady) return;
+    EnterCriticalSection(&g_pcmCs);
+    out.reserve(g_pcm.size());
+    for (int16_t s : g_pcm) out.push_back(s / 32768.0f);
+    g_pcm.clear();
+    LeaveCriticalSection(&g_pcmCs);
+}
+
+// dictation state transitions --------------------------------------------------
+static void StartListening() {
+    if (!g_enabled || g_listening || g_finishing || !g_rec) return;
+    g_buffer.clear(); g_liveText.clear();
+    if (g_cfg.neuralEngine) {
+        if (EnsureNeural() && StartWaveCapture()) {
+            g_neuralListening = true;
+            g_listening = true; g_blinkOn = true;
+            SetTimer(g_hwnd, IDT_OVERLAY, 550, nullptr);
+            ShowOverlay(true);
+            InvalidateRect(g_overlay, nullptr, FALSE);
+            return;
+        }
+        Log("neural start failed, falling back to SAPI for this utterance");
+    }
+    HRESULT hr = g_rec->SetRecoState(SPRST_ACTIVE);
+    if (FAILED(hr)) { LogHr("SetRecoState ACTIVE", hr); return; }
+    g_listening = true; g_blinkOn = true;
+    SetTimer(g_hwnd, IDT_OVERLAY, 550, nullptr);
+    ShowOverlay(true);
+    InvalidateRect(g_overlay, nullptr, FALSE);
+}
+static void CancelListening() {
+    KillTimer(g_hwnd, IDT_FINISH); KillTimer(g_hwnd, IDT_OVERLAY);
+    g_finishing = false; g_listening = false;
+    if (g_neuralListening) {
+        g_neuralListening = false;
+        std::vector<float> sink;
+        StopWaveCapture(sink);
+    }
+    g_buffer.clear(); g_liveText.clear();
+    if (g_rec) g_rec->SetRecoState(SPRST_INACTIVE);
+    ShowOverlay(false);
+}
+static void FinishListening() {
+    KillTimer(g_hwnd, IDT_FINISH); KillTimer(g_hwnd, IDT_OVERLAY);
+    g_finishing = false; g_listening = false;
+    ShowOverlay(false);
+    std::wstring text;
+    if (g_neuralListening) {
+        g_neuralListening = false;
+        std::vector<float> samples;
+        StopWaveCapture(samples);
+        text = NeuralTranscribeSamples(samples);
+    } else {
+        if (g_rec) g_rec->SetRecoState(SPRST_INACTIVE);
+        text = TrimW(g_buffer);
+    }
+    g_buffer.clear(); g_liveText.clear();
+    if (g_testMode) {
+        if (!text.empty()) { printf("%s\n", Narrow(text).c_str()); fflush(stdout); }
+        return;
+    }
+    if (text.empty()) { Log("dictation finished with no recognized text"); return; }
+    text = ApplyPipeline(text);
+    if (text.empty()) { Log("dictation became empty after output pipeline"); return; }
+    g_lastDictation = text;
+    if (g_cfg.appendSpace) {
+        wchar_t last = text.back();
+        if (last != L' ' && last != L'\t' && last != L'\n') text += L' ';
+    }
+    PasteText(text);
+    AppendHistory(text);
+    Log("dictated"); // length in history; keep log terse
+}
+
+// keyboard hook ---------------------------------------------------------------
+static LRESULT CALLBACK HookProc(int nCode, WPARAM wp, LPARAM lp) {
+    if (nCode == HC_ACTION && g_enabled && g_hwnd) {
+        auto* k = (KBDLLHOOKSTRUCT*)lp;
+        bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+        bool up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
+        // track modifiers for the Ctrl+Alt+V re-paste chord
+        if (k->vkCode == VK_LCONTROL || k->vkCode == VK_RCONTROL) g_ctrlDown = down;
+        if (k->vkCode == VK_LMENU || k->vkCode == VK_RMENU) g_altDown = down;
+        if (down && g_ctrlDown && g_altDown && k->vkCode == 'V' && !g_listening && !g_finishing)
+            PostMessageW(g_hwnd, WM_REPASTE, 0, 0);
+        {
+            static bool mHeld = false, aHeld = false;
+            if (k->vkCode == 'M') {
+                if (down && g_ctrlDown && g_altDown && !mHeld) {
+                    mHeld = true;
+                    PostMessageW(g_hwnd, WM_MEETING_TOGGLE, 0, 0);
+                } else if (up) mHeld = false;
+            }
+            if (k->vkCode == 'A') {
+                if (down && g_ctrlDown && g_altDown && !aHeld) {
+                    aHeld = true;
+                    PostMessageW(g_hwnd, WM_ANNOTATE_TOGGLE, 0, 0);
+                } else if (up) aHeld = false;
+            }
+        }
+        if ((int)k->vkCode == g_cfg.hotkeyVk) {
+            if (g_cfg.tapMode) {
+                static bool keyPhysicallyDown = false;
+                if (down && !keyPhysicallyDown) {
+                    keyPhysicallyDown = true;
+                    if (!g_listening && !g_finishing) PostMessageW(g_hwnd, WM_START_LISTEN, 0, 0);
+                    else if (g_listening && !g_finishing) PostMessageW(g_hwnd, WM_FINISH_LISTEN, 0, 0);
+                } else if (up) keyPhysicallyDown = false;
+            } else {
+                if (down) {
+                    if (!g_listening && !g_finishing) PostMessageW(g_hwnd, WM_START_LISTEN, 0, 0);
+                } else if (up) {
+                    if (g_listening && !g_finishing) PostMessageW(g_hwnd, WM_FINISH_LISTEN, 0, 0);
+                }
+            }
+        }
+        if (k->vkCode == VK_ESCAPE && down && g_listening)
+            PostMessageW(g_hwnd, WM_CANCEL_LISTEN, 0, 0);
+    }
+    return CallNextHookEx(g_hook, nCode, wp, lp);
+}
+
+// history viewer (searchable) ---------------------------------------------------
+static HWND g_histWnd = nullptr, g_histSearch = nullptr, g_histText = nullptr;
+static std::vector<std::wstring> g_historyLines;
+static void RefreshHistoryView() {
+    wchar_t buf[512];
+    std::wstring filter;
+    if (g_histSearch) {
+        int n = GetWindowTextLengthW(g_histSearch);
+        if (n > 0 && n < (int)(sizeof(buf) / sizeof(wchar_t))) {
+            GetWindowTextW(g_histSearch, buf, (int)(sizeof(buf) / sizeof(wchar_t)));
+            filter = LowerW(buf);
+        }
+    }
+    std::wstring content = ReadTextFileUtf8(g_cfg.historyPath);
+    g_historyLines.clear();
+    for (auto& line : SplitLines(content))
+        if (!TrimW(line).empty()) g_historyLines.push_back(line);
+    std::wstring shown;
+    for (auto& line : g_historyLines) {
+        if (filter.empty() || LowerW(line).find(filter) != std::wstring::npos) {
+            if (!shown.empty()) shown += L"\r\n";
+            shown += line;
+        }
+    }
+    if (shown.empty()) shown = L"(no dictations yet)";
+    if (g_histText) SetWindowTextW(g_histText, shown.c_str());
+    // keep last-dictation memory in sync with what is on disk
+    if (!g_historyLines.empty()) {
+        const std::wstring& lastLine = g_historyLines.back();
+        size_t close = lastLine.rfind(L"] ");
+        g_lastDictation = TrimW(close == std::wstring::npos ? lastLine : lastLine.substr(close + 2));
+    }
+}
+static LRESULT CALLBACK HistoryProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        g_histSearch = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER,
+                                       10, 10, 700, 28, hwnd, (HMENU)(uintptr_t)3001, g_hInst, nullptr);
+        g_histText = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER |
+                                       ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
+                                     10, 48, 700, 440, hwnd, (HMENU)(uintptr_t)3002, g_hInst, nullptr);
+        HFONT f = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        SendMessageW(g_histSearch, WM_SETFONT, (WPARAM)f, TRUE);
+        SendMessageW(g_histText, WM_SETFONT, (WPARAM)f, TRUE);
+        return 0;
+    }
+    case WM_SIZE: {
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        if (g_histSearch) SetWindowPos(g_histSearch, nullptr, 10, 10, rc.right - 20, 28, SWP_NOZORDER);
+        if (g_histText) SetWindowPos(g_histText, nullptr, 10, 48, rc.right - 20,
+                                     rc.bottom - 58 > 0 ? rc.bottom - 58 : 0, SWP_NOZORDER);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == 3001 && HIWORD(wp) == EN_CHANGE) RefreshHistoryView();
+        return 0;
+    case WM_DESTROY:
+        g_histWnd = g_histSearch = g_histText = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void ShowHistoryViewer() {
+    if (g_histWnd) {
+        ShowWindow(g_histWnd, SW_RESTORE);
+        SetForegroundWindow(g_histWnd);
+        RefreshHistoryView();
+        return;
+    }
+    g_histWnd = CreateWindowExW(0, L"LilyHistoryWindow", L"Lily - dictation history (type to search)",
+                                WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 760, 560,
+                                nullptr, nullptr, g_hInst, nullptr);
+    if (!g_histWnd) return;
+    RefreshHistoryView();
+    ShowWindow(g_histWnd, SW_SHOW);
+    UpdateWindow(g_histWnd);
+}
+
+// transcript store + search (shared by MCP / local API) -------------------------
+struct TranscriptEntry {
+    std::string id, kind, timestamp, title, text;
+};
+static std::wstring FormatFileTime(const FILETIME& ft) {
+    FILETIME local{};
+    FileTimeToLocalFileTime(&ft, &local);
+    SYSTEMTIME st{};
+    FileTimeToSystemTime(&local, &st);
+    wchar_t buf[64];
+    _snwprintf_s(buf, 64, _TRUNCATE, L"%04d-%02d-%02d %02d:%02d:%02d",
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return buf;
+}
+static std::vector<TranscriptEntry> LoadEntries() {
+    std::vector<TranscriptEntry> out;
+    int idx = 0;
+    for (auto& line : SplitLines(ReadTextFileUtf8(g_cfg.historyPath))) {
+        std::wstring t = TrimW(line);
+        if (t.empty()) continue;
+        idx++;
+        TranscriptEntry e;
+        char idbuf[32];
+        _snprintf_s(idbuf, sizeof(idbuf), _TRUNCATE, "dict-%04d", idx);
+        e.id = idbuf; e.kind = "dictation";
+        size_t close = t.rfind(L"] ");
+        if (!t.empty() && t.front() == L'[' && close != std::wstring::npos) {
+            e.timestamp = Narrow(t.substr(1, close - 1));
+            e.text = Narrow(TrimW(t.substr(close + 2)));
+        } else e.text = Narrow(t);
+        e.title = e.text.substr(0, 80);
+        out.push_back(e);
+    }
+    const wchar_t* pats[] = {L"*.txt", L"*.md"};
+    for (auto* pat : pats) {
+        std::wstring full = g_cfg.meetingsDir + L"\\" + pat;
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW(full.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            TranscriptEntry e;
+            e.kind = "meeting";
+            std::wstring name = fd.cFileName;
+            size_t dot = name.find_last_of(L'.');
+            e.id = Narrow(dot == std::wstring::npos ? name : name.substr(0, dot));
+            e.timestamp = Narrow(FormatFileTime(fd.ftLastWriteTime));
+            e.text = Narrow(ReadTextFileUtf8(g_cfg.meetingsDir + L"\\" + name));
+            auto lines = SplitLines(Wide(e.text));
+            e.title = lines.empty() ? e.id : Narrow(TrimW(lines[0]));
+            out.push_back(e);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return out;
+}
+static const TranscriptEntry* FindEntry(const std::vector<TranscriptEntry>& entries,
+                                        const std::string& id) {
+    for (auto& e : entries) if (e.id == id) return &e;
+    return nullptr;
+}
+static std::string StemToken(std::string t) {
+    auto ends = [&t](const char* suf) {
+        size_t n = strlen(suf);
+        return t.size() > n && t.compare(t.size() - n, n, suf) == 0;
+    };
+    if (t.size() > 4 && ends("ies")) { t.resize(t.size() - 3); t += "y"; }
+    else if (t.size() > 5 && ends("ing")) t.resize(t.size() - 3);
+    else if (t.size() > 4 && ends("ed")) t.resize(t.size() - 2);
+    else if (t.size() > 4 && ends("es")) t.resize(t.size() - 2);
+    else if (t.size() > 3 && ends("s") && !ends("ss")) t.resize(t.size() - 1);
+    return t;
+}
+static std::vector<std::string> Tokenize(const std::string& s, bool stem) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80) {
+            cur += (char)tolower(c);
+        } else if (!cur.empty()) {
+            out.push_back(stem ? StemToken(cur) : cur);
+            cur.clear();
+        }
+    }
+    if (!cur.empty()) out.push_back(stem ? StemToken(cur) : cur);
+    return out;
+}
+static std::string MakeSnippet(const std::string& text, const std::vector<std::string>& qraw) {
+    std::string low;
+    low.reserve(text.size());
+    for (unsigned char c : text) low += (char)tolower(c);
+    size_t pos = std::string::npos;
+    for (auto& q : qraw) {
+        pos = low.find(q);
+        if (pos != std::string::npos) break;
+        // prefix (fuzzy) match
+        for (size_t i = 0; i + q.size() <= low.size(); i++)
+            if (low.compare(i, q.size(), q) == 0) { pos = i; break; }
+        if (pos != std::string::npos) break;
+    }
+    if (pos == std::string::npos) pos = 0;
+    size_t begin = pos > 60 ? pos - 60 : 0;
+    size_t end = std::min(text.size(), pos + 140);
+    return (begin ? "..." : "") + text.substr(begin, end - begin) + (end < text.size() ? "..." : "");
+}
+static std::vector<std::pair<double, TranscriptEntry>> SearchEntries(
+        const std::vector<TranscriptEntry>& entries, const std::string& query, int limit) {
+    std::vector<std::pair<double, TranscriptEntry>> hits;
+    auto qraw = Tokenize(query, false);
+    auto qstem = Tokenize(query, true);
+    if (qstem.empty() || entries.empty()) return hits;
+    const double k1 = 1.2, b = 0.75;
+    int N = (int)entries.size();
+    std::vector<std::map<std::string, int>> dfs(N);
+    std::vector<int> lens(N, 0);
+    std::map<std::string, int> df;
+    double avgdl = 0;
+    for (int i = 0; i < N; i++) {
+        for (auto& t : Tokenize(entries[i].text + " " + entries[i].title, true)) {
+            if (dfs[i][t]++ == 0) df[t]++;
+            lens[i]++;
+        }
+        avgdl += lens[i];
+    }
+    avgdl /= N;
+    if (avgdl <= 0) avgdl = 1;
+    for (int i = 0; i < N; i++) {
+        double score = 0;
+        for (size_t qi = 0; qi < qstem.size(); qi++) {
+            const std::string& q = qstem[qi];
+            auto addTerm = [&](const std::string& term, double weight) {
+                auto it = dfs[i].find(term);
+                if (it == dfs[i].end()) return;
+                int dfi = df[term];
+                double idf = log(1.0 + (N - dfi + 0.5) / (dfi + 0.5));
+                double tf = it->second;
+                double denom = tf + k1 * (1 - b + b * (double)lens[i] / avgdl);
+                score += weight * idf * (tf * (k1 + 1) / denom);
+            };
+            addTerm(q, 1.0);
+            // fuzzy: doc terms sharing a prefix with the query term
+            if (q.size() >= 4) {
+                for (auto& kv : dfs[i]) {
+                    const std::string& t = kv.first;
+                    if (t != q && t.size() >= 4 &&
+                        (t.compare(0, q.size() < t.size() ? q.size() : t.size(),
+                                   q.substr(0, q.size() < t.size() ? q.size() : t.size())) == 0))
+                        addTerm(t, 0.4);
+                }
+            }
+        }
+        if (score > 0) hits.emplace_back(score, entries[i]);
+    }
+    std::sort(hits.begin(), hits.end(),
+              [](const auto& a, const auto& b2) { return a.first > b2.first; });
+    if (limit > 0 && (int)hits.size() > limit) hits.resize(limit);
+    return hits;
+}
+
+// minimal JSON helpers (enough for MCP request/response shaping) ----------------
+static std::string JsonQuote(const std::string& s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) { char b[8]; _snprintf_s(b, sizeof(b), _TRUNCATE, "\\u%04x", c); out += b; }
+            else out += (char)c;
+        }
+    }
+    out += "\"";
+    return out;
+}
+static void AppendUtf8(std::string& out, unsigned cp) {
+    if (cp < 0x80) out += (char)cp;
+    else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+    else { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 0x3F)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+}
+static bool JsonExtractString(const std::string& json, const char* key, std::string& out, size_t from = 0) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = json.find(pat, from);
+    if (p == std::string::npos) return false;
+    p = json.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    p++;
+    while (p < json.size() && isspace((unsigned char)json[p])) p++;
+    if (p >= json.size() || json[p] != '"') return false;
+    p++;
+    out.clear();
+    while (p < json.size()) {
+        char c = json[p++];
+        if (c == '"') return true;
+        if (c == '\\' && p < json.size()) {
+            char e = json[p++];
+            switch (e) {
+            case 'n': out += '\n'; break;
+            case 't': out += '\t'; break;
+            case 'r': out += '\r'; break;
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
+            case 'u': {
+                if (p + 4 > json.size()) return false;
+                unsigned cp = (unsigned)strtoul(json.substr(p, 4).c_str(), nullptr, 16);
+                p += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= json.size() &&
+                    json[p] == '\\' && json[p + 1] == 'u') {
+                    unsigned lo = (unsigned)strtoul(json.substr(p + 2, 4).c_str(), nullptr, 16);
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        p += 6;
+                    }
+                }
+                AppendUtf8(out, cp);
+                break;
+            }
+            default: out += e; break;
+            }
+        } else out += c;
+    }
+    return false;
+}
+static int JsonExtractInt(const std::string& json, const char* key, int dflt, size_t from = 0) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = json.find(pat, from);
+    if (p == std::string::npos) return dflt;
+    p = json.find(':', p + pat.size());
+    if (p == std::string::npos) return dflt;
+    return atoi(json.c_str() + p + 1);
+}
+static std::string JsonExtractRawId(const std::string& json) {
+    size_t p = json.find("\"id\"");
+    if (p == std::string::npos) return "";
+    p = json.find(':', p + 4);
+    if (p == std::string::npos) return "";
+    p++;
+    while (p < json.size() && isspace((unsigned char)json[p])) p++;
+    if (p >= json.size()) return "";
+    if (json[p] == '"') {
+        size_t e = p + 1;
+        while (e < json.size()) { if (json[e] == '\\') e += 2; else if (json[e] == '"') break; else e++; }
+        return json.substr(p, e - p + 1);
+    }
+    size_t e = p;
+    while (e < json.size() && json[e] != ',' && json[e] != '}' && !isspace((unsigned char)json[e])) e++;
+    return json.substr(p, e - p);
+}
+static std::string EntryJson(const TranscriptEntry& e, bool withText, double score = -1) {
+    std::string s = "{\"id\":" + JsonQuote(e.id) + ",\"kind\":" + JsonQuote(e.kind) +
+                    ",\"timestamp\":" + JsonQuote(e.timestamp) + ",\"title\":" + JsonQuote(e.title);
+    if (score >= 0) { char b[32]; _snprintf_s(b, sizeof(b), _TRUNCATE, "%.3f", score); s += ",\"score\":"; s += b; }
+    if (withText) s += ",\"text\":" + JsonQuote(e.text);
+    s += "}";
+    return s;
+}
+static size_t ArgsPos(const std::string& json) {
+    size_t p = json.find("\"arguments\"");
+    return p == std::string::npos ? 0 : p;
+}
+
+// MCP server over stdio -----------------------------------------------------------
+static void McpSend(const std::string& line) {
+    std::cout << line << "\n";
+    std::cout.flush();
+}
+static void RunMcpServer() {
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (TrimW(Wide(line)).empty()) continue;
+        std::string method;
+        JsonExtractString(line, "method", method);
+        std::string rawId = JsonExtractRawId(line);
+        auto respond = [&](const std::string& result) {
+            if (rawId.empty()) return;
+            McpSend("{\"jsonrpc\":\"2.0\",\"id\":" + rawId + ",\"result\":" + result + "}");
+        };
+        auto respondError = [&](int code, const std::string& msg) {
+            if (rawId.empty()) return;
+            McpSend("{\"jsonrpc\":\"2.0\",\"id\":" + rawId + ",\"error\":{\"code\":" +
+                    std::to_string(code) + ",\"message\":" + JsonQuote(msg) + "}}");
+        };
+        if (method == "initialize") {
+            respond("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{}},"
+                    "\"serverInfo\":{\"name\":\"lily\",\"version\":" + JsonQuote(Narrow(kVersion)) + "}}");
+        } else if (method == "ping") {
+            respond("{}");
+        } else if (method.rfind("notifications/", 0) == 0) {
+            continue;
+        } else if (method == "tools/list") {
+            respond("{\"tools\":["
+                "{\"name\":\"list_meetings\",\"description\":\"Meetings recorded on this machine, newest first.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}},"
+                "{\"name\":\"list_dictations\",\"description\":\"Recent dictations from history, newest first.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}},"
+                "{\"name\":\"search_transcripts\",\"description\":\"BM25-ranked search over transcripts (dictations and meetings).\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}},"
+                "{\"name\":\"get_transcript\",\"description\":\"One transcript by id (dict-0001 or a meeting file stem).\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}},"
+                "{\"name\":\"get_meeting_notes\",\"description\":\"Stored notes/title for a meeting id, when present.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}},"
+                "{\"name\":\"get_chapters\",\"description\":\"Topic chapters for a meeting id (empty until meeting chapters are stored).\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}}"
+                "]}");
+        } else if (method == "resources/list") {
+            auto entries = LoadEntries();
+            std::string res = "{\"resources\":[";
+            bool first = true;
+            for (auto& e : entries) {
+                if (!first) res += ",";
+                first = false;
+                std::string uri = std::string("lily://") + e.kind + "/" + e.id;
+                res += "{\"uri\":" + JsonQuote(uri) + ",\"name\":" + JsonQuote(e.title) +
+                       ",\"mimeType\":\"text/markdown\"}";
+            }
+            res += "]}";
+            respond(res);
+        } else if (method == "resources/read") {
+            std::string uri;
+            JsonExtractString(line, "uri", uri);
+            auto entries = LoadEntries();
+            const TranscriptEntry* found = nullptr;
+            for (auto& e : entries)
+                if (uri.size() >= e.id.size() && uri.compare(uri.size() - e.id.size(), e.id.size(), e.id) == 0)
+                    found = &e;
+            if (!found) { respondError(-32004, "resource not found"); continue; }
+            std::string md = "# " + found->title + "\n\n- kind: " + found->kind +
+                             "\n- timestamp: " + found->timestamp + "\n\n" + found->text + "\n";
+            respond("{\"contents\":[{\"uri\":" + JsonQuote(uri) +
+                    ",\"mimeType\":\"text/markdown\",\"text\":" + JsonQuote(md) + "}]}");
+        } else if (method == "tools/call") {
+            std::string name;
+            JsonExtractString(line, "name", name, line.find("\"params\""));
+            size_t ap = ArgsPos(line);
+            auto entries = LoadEntries();
+            std::string payload;
+            if (name == "list_meetings" || name == "list_dictations") {
+                std::string kind = (name == "list_meetings") ? "meeting" : "dictation";
+                int limit = JsonExtractInt(line, "limit", 20, ap);
+                payload = "{\"items\":[";
+                int count = 0;
+                bool first = true;
+                for (size_t i = entries.size(); i-- > 0 && count < limit;) {
+                    if (entries[i].kind != kind) continue;
+                    if (!first) payload += ",";
+                    first = false;
+                    payload += EntryJson(entries[i], false);
+                    count++;
+                }
+                payload += "],\"count\":" + std::to_string(count) + "}";
+            } else if (name == "search_transcripts") {
+                std::string q;
+                JsonExtractString(line, "query", q, ap);
+                int limit = JsonExtractInt(line, "limit", 10, ap);
+                auto hits = SearchEntries(entries, q, limit);
+                auto qraw = Tokenize(q, false);
+                payload = "{\"hits\":[";
+                bool first = true;
+                for (auto& h : hits) {
+                    if (!first) payload += ",";
+                    first = false;
+                    std::string item = EntryJson(h.second, false, h.first);
+                    item.insert(item.size() - 1, ",\"snippet\":" + JsonQuote(MakeSnippet(h.second.text, qraw)));
+                    payload += item;
+                }
+                payload += "]}";
+            } else if (name == "get_transcript" || name == "get_meeting_notes" || name == "get_chapters") {
+                std::string id;
+                if (!JsonExtractString(line, "id", id, ap)) JsonExtractString(line, "meeting_id", id, ap);
+                const TranscriptEntry* e = FindEntry(entries, id);
+                if (!e) { respondError(-32004, "not found: " + id); continue; }
+                if (name == "get_transcript") {
+                    payload = EntryJson(*e, true);
+                } else if (name == "get_meeting_notes") {
+                    std::string notes;
+                    size_t np = e->text.find("## Notes");
+                    if (np != std::string::npos) notes = e->text.substr(np);
+                    payload = "{\"id\":" + JsonQuote(e->id) + ",\"title\":" + JsonQuote(e->title) +
+                              ",\"notes\":" + JsonQuote(notes) + "}";
+                } else {
+                    payload = "{\"id\":" + JsonQuote(e->id) + ",\"chapters\":[]}";
+                }
+            } else {
+                respondError(-32602, "unknown tool: " + name);
+                continue;
+            }
+            respond("{\"content\":[{\"type\":\"text\",\"text\":" + JsonQuote(payload) +
+                    "}],\"structuredContent\":" + payload + "}");
+        } else {
+            respondError(-32601, "method not found: " + method);
+        }
+    }
+}
+
+// authenticated local HTTP API -----------------------------------------------------
+static std::string g_apiToken;
+static SOCKET g_apiListen = INVALID_SOCKET;
+static volatile LONG g_apiStop = 0;
+static std::string LoadOrCreateApiToken() {
+    std::wstring existing = TrimW(ReadTextFileUtf8(g_cfg.apiTokenPath));
+    if (!existing.empty()) return Narrow(existing);
+    uint64_t x = (uint64_t)GetTickCount64() ^ (uint64_t)time(nullptr) * 2654435761ull ^
+                 (uint64_t)GetCurrentProcessId() << 32;
+    std::string tok;
+    const char* hexd = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        tok += hexd[x & 0xF];
+    }
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, g_cfg.apiTokenPath.c_str(), L"w") == 0 && f) {
+        fwrite(tok.c_str(), 1, tok.size(), f);
+        fclose(f);
+    }
+    return tok;
+}
+static void HttpSend(SOCKET s, int code, const char* status, const std::string& body) {
+    char hdr[512];
+    int n = _snprintf_s(hdr, sizeof(hdr), _TRUNCATE,
+                        "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                        code, status, body.size());
+    send(s, hdr, n, 0);
+    if (!body.empty()) send(s, body.c_str(), (int)body.size(), 0);
+}
+static bool HeaderHasToken(const std::string& req) {
+    std::string low = req;
+    for (auto& c : low) c = (char)tolower((unsigned char)c);
+    std::string pat = "x-lily-token:";
+    size_t p = low.find(pat);
+    if (p == std::string::npos) return false;
+    p += pat.size();
+    while (p < low.size() && isspace((unsigned char)low[p])) p++;
+    size_t e = low.find("\r\n", p);
+    std::wstring got = TrimW(Wide(low.substr(p, e == std::string::npos ? std::string::npos : e - p)));
+    return Narrow(got) == g_apiToken;
+}
+static DWORD WINAPI ApiThreadProc(LPVOID) {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
+    g_apiListen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (g_apiListen == INVALID_SOCKET) { WSACleanup(); return 1; }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((u_short)g_cfg.apiPort);
+    if (bind(g_apiListen, (sockaddr*)&addr, sizeof(addr)) != 0 ||
+        listen(g_apiListen, 8) != 0) {
+        Log("local API bind/listen failed");
+        closesocket(g_apiListen);
+        g_apiListen = INVALID_SOCKET;
+        WSACleanup();
+        return 1;
+    }
+    Log("local API listening on 127.0.0.1");
+    while (!g_apiStop) {
+        fd_set rf{};
+        FD_SET(g_apiListen, &rf);
+        timeval tv{0, 500000};
+        if (select(0, &rf, nullptr, nullptr, &tv) <= 0) continue;
+        SOCKET c = accept(g_apiListen, nullptr, nullptr);
+        if (c == INVALID_SOCKET) continue;
+        char buf[8192]{};
+        int got = recv(c, buf, (int)sizeof(buf) - 1, 0);
+        if (got <= 0) { closesocket(c); continue; }
+        std::string req(buf, (size_t)got);
+        std::string method, path;
+        {
+            size_t sp1 = req.find(' ');
+            size_t sp2 = sp1 == std::string::npos ? sp1 : req.find(' ', sp1 + 1);
+            if (sp1 != std::string::npos && sp2 != std::string::npos) {
+                method = req.substr(0, sp1);
+                path = req.substr(sp1 + 1, sp2 - sp1 - 1);
+            }
+        }
+        if (!HeaderHasToken(req)) {
+            HttpSend(c, 401, "Unauthorized", "{\"error\":\"bad or missing X-Lily-Token\"}");
+            closesocket(c);
+            continue;
+        }
+        std::string base = path.substr(0, path.find('?'));
+        if (method == "GET" && base == "/status") {
+            std::string body = "{\"app\":\"lily\",\"version\":" + JsonQuote(Narrow(kVersion)) +
+                ",\"enabled\":" + std::string(g_enabled ? "true" : "false") +
+                ",\"listening\":" + std::string(g_listening ? "true" : "false") +
+                ",\"tap_mode\":" + std::string(g_cfg.tapMode ? "true" : "false") +
+                ",\"hotkey_vk\":" + std::to_string(g_cfg.hotkeyVk) +
+                ",\"last_length\":" + std::to_string(g_lastDictation.size()) + "}";
+            HttpSend(c, 200, "OK", body);
+        } else if (method == "GET" && base == "/last") {
+            HttpSend(c, 200, "OK", "{\"text\":" + JsonQuote(Narrow(g_lastDictation)) + "}");
+        } else if (method == "GET" && base == "/history") {
+            std::string q;
+            size_t qp = path.find("q=");
+            if (qp != std::string::npos) {
+                std::string raw = path.substr(qp + 2);
+                size_t amp = raw.find('&');
+                if (amp != std::string::npos) raw = raw.substr(0, amp);
+                // minimal percent-decoding for spaces
+                std::string dec;
+                for (size_t i = 0; i < raw.size(); i++) {
+                    if (raw[i] == '%' && i + 2 < raw.size())
+                        dec += (char)strtol(raw.substr(i + 1, 2).c_str(), nullptr, 16), i += 2;
+                    else if (raw[i] == '+') dec += ' ';
+                    else dec += raw[i];
+                }
+                q = dec;
+            }
+            auto entries = LoadEntries();
+            std::string body;
+            if (q.empty()) {
+                body = "{\"items\":[";
+                bool first = true;
+                for (size_t i = entries.size(); i-- > 0;) {
+                    if (!first) body += ",";
+                    first = false;
+                    body += EntryJson(entries[i], true);
+                    if (body.size() > 200000) break;
+                }
+                body += "]}";
+            } else {
+                auto hits = SearchEntries(entries, q, 20);
+                body = "{\"hits\":[";
+                bool first = true;
+                for (auto& h : hits) {
+                    if (!first) body += ",";
+                    first = false;
+                    body += EntryJson(h.second, true, h.first);
+                }
+                body += "]}";
+            }
+            HttpSend(c, 200, "OK", body);
+        } else if (method == "POST" && base == "/paste-last") {
+            if (g_lastDictation.empty()) HttpSend(c, 404, "Not Found", "{\"error\":\"no last dictation\"}");
+            else {
+                PostMessageW(g_hwnd, WM_REPASTE, 0, 0);
+                HttpSend(c, 200, "OK", "{\"queued\":true}");
+            }
+        } else {
+            HttpSend(c, 404, "Not Found", "{\"error\":\"unknown route\"}");
+        }
+        closesocket(c);
+    }
+    if (g_apiListen != INVALID_SOCKET) { closesocket(g_apiListen); g_apiListen = INVALID_SOCKET; }
+    WSACleanup();
+    return 0;
+}
+
+// meetings + annotate -------------------------------------------------------------
+static void ShowBalloon(const std::wstring& text) {
+    if (g_headless || !g_trayAdded) return;
+    NOTIFYICONDATAW nid = g_nid;
+    nid.uFlags = NIF_INFO;
+    wcscpy_s(nid.szInfoTitle, L"Lily");
+    wcsncpy_s(nid.szInfo, text.c_str(), 255);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+static std::wstring TimestampId() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t buf[64];
+    _snwprintf_s(buf, 64, _TRUNCATE, L"%04d%02d%02d-%02d%02d%02d",
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return buf;
+}
+// --- system audio loopback (WASAPI) ---
+static bool g_meetingRec = false;
+static HANDLE g_sysThread = nullptr;
+static volatile LONG g_sysRun = 0;
+static std::vector<float> g_sysSamples;
+static CRITICAL_SECTION g_sysCs;
+static bool g_sysCsReady = false;
+static volatile LONG g_meetingWorkerDone = 0;
+static std::wstring g_lastMeetingMd;
+static DWORD WINAPI SysCaptureProc(LPVOID) {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(hr)) { Log("meeting: CoInitializeEx failed"); return 1; }
+    IMMDeviceEnumerator* en = nullptr;
+    hr = CoCreateInstance(CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, IID_IMMDeviceEnumerator, (void**)&en);
+    IMMDevice* dev = nullptr;
+    if (SUCCEEDED(hr)) hr = en->GetDefaultAudioEndpoint(eRender, eMultimedia, &dev);
+    if (en) en->Release();
+    IAudioClient* client = nullptr;
+    if (SUCCEEDED(hr)) hr = dev->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, (void**)&client);
+    if (dev) dev->Release();
+    WAVEFORMATEX* pwf = nullptr;
+    if (SUCCEEDED(hr)) hr = client->GetMixFormat(&pwf);
+    int channels = pwf ? (int)pwf->nChannels : 2;
+    int rate = pwf ? (int)pwf->nSamplesPerSec : 48000;
+    int bits = pwf ? (int)pwf->wBitsPerSample : 32;
+    bool isFloat = false;
+    if (pwf) {
+        if (pwf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) isFloat = true;
+        else if (pwf->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+            auto* ext = (WAVEFORMATEXTENSIBLE*)pwf;
+            isFloat = ext->SubFormat.Data1 == 3;
+        }
+    }
+    if (SUCCEEDED(hr))
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                200000, 0, pwf, nullptr);
+    IAudioCaptureClient* cap = nullptr;
+    if (SUCCEEDED(hr)) hr = client->GetService(IID_IAudioCaptureClient, (void**)&cap);
+    if (FAILED(hr)) {
+        LogHr("meeting: WASAPI loopback init", hr);
+        if (cap) cap->Release();
+        if (client) client->Release();
+        if (pwf) CoTaskMemFree(pwf);
+        CoUninitialize();
+        return 1;
+    }
+    client->Start();
+    while (InterlockedCompareExchange(&g_sysRun, 1, 1) == 1) {
+        UINT32 packet = 0;
+        if (FAILED(cap->GetNextPacketSize(&packet)) || packet == 0) { Sleep(10); continue; }
+        while (packet > 0 && InterlockedCompareExchange(&g_sysRun, 1, 1) == 1) {
+            BYTE* data = nullptr;
+            DWORD flags = 0;
+            UINT32 frames = 0;
+            if (FAILED(cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+            std::vector<float> mono;
+            mono.reserve(frames);
+            if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data) {
+                for (UINT32 i = 0; i < frames; i++) {
+                    double sum = 0;
+                    for (int c = 0; c < channels; c++) {
+                        size_t idx = (size_t)i * channels + c;
+                        if (isFloat) sum += ((float*)data)[idx];
+                        else if (bits == 16) sum += ((int16_t*)data)[idx] / 32768.0;
+                        else if (bits == 32) sum += ((int32_t*)data)[idx] / 2147483648.0;
+                        else if (bits == 8) sum += (((uint8_t*)data)[idx] - 128) / 128.0;
+                    }
+                    mono.push_back((float)(sum / (channels ? channels : 1)));
+                }
+            } else mono.assign(frames, 0.0f);
+            cap->ReleaseBuffer(frames);
+            if (rate != 16000 && !mono.empty()) {
+                std::vector<float> rs;
+                size_t outLen = (size_t)((double)mono.size() * 16000.0 / rate);
+                rs.resize(outLen);
+                for (size_t i = 0; i < outLen; i++) {
+                    double src = (double)i * rate / 16000.0;
+                    size_t lo = (size_t)src;
+                    size_t hi = std::min(lo + 1, mono.size() - 1);
+                    double frac = src - lo;
+                    rs[i] = (float)(mono[lo] * (1 - frac) + mono[hi] * frac);
+                }
+                mono.swap(rs);
+            }
+            EnterCriticalSection(&g_sysCs);
+            g_sysSamples.insert(g_sysSamples.end(), mono.begin(), mono.end());
+            LeaveCriticalSection(&g_sysCs);
+            if (FAILED(cap->GetNextPacketSize(&packet))) packet = 0;
+        }
+    }
+    client->Stop();
+    cap->Release();
+    client->Release();
+    if (pwf) CoTaskMemFree(pwf);
+    CoUninitialize();
+    return 0;
+}
+struct MeetingJob { std::wstring id, micPath, sysPath, mdPath; };
+static DWORD WINAPI MeetingWorkerProc(LPVOID param) {
+    auto* job = (MeetingJob*)param;
+    std::wstring micText, sysText;
+    if (!job->micPath.empty()) TranscribeViaSelf(job->micPath, g_cfg.neuralEngine, micText);
+    if (!job->sysPath.empty()) TranscribeViaSelf(job->sysPath, g_cfg.neuralEngine, sysText);
+    if (!job->micPath.empty()) DeleteFileW(job->micPath.c_str());
+    if (!job->sysPath.empty()) DeleteFileW(job->sysPath.c_str());
+    std::wstring content = L"Meeting " + job->id + L"\n\n## Mic\n" + micText +
+                           L"\n\n## System\n" + sysText + L"\n\n## Notes\n";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, job->mdPath.c_str(), L"wb") == 0 && f) {
+        std::string bytes = Narrow(content);
+        fwrite(bytes.c_str(), 1, bytes.size(), f);
+        fclose(f);
+    }
+    g_lastMeetingMd = job->mdPath;
+    InterlockedExchange(&g_meetingWorkerDone, 1);
+    if (g_hwnd) PostMessageW(g_hwnd, WM_MEETING_DONE, 0, (LPARAM)new std::wstring(job->mdPath));
+    delete job;
+    return 0;
+}
+static bool StartMeeting() {
+    if (g_meetingRec) return false;
+    if (g_listening) CancelListening();
+    EnsureDir(g_cfg.meetingsDir);
+    if (!g_sysCsReady) { InitializeCriticalSection(&g_sysCs); g_sysCsReady = true; }
+    EnterCriticalSection(&g_sysCs);
+    g_sysSamples.clear();
+    LeaveCriticalSection(&g_sysCs);
+    bool micOk = StartWaveCapture();
+    if (!micOk) Log("meeting: mic capture failed, recording system audio only");
+    g_meetingRec = true;
+    InterlockedExchange(&g_sysRun, 1);
+    InterlockedExchange(&g_meetingWorkerDone, 0);
+    g_sysThread = CreateThread(nullptr, 0, SysCaptureProc, nullptr, 0, nullptr);
+    if (!g_sysThread && !micOk) {
+        g_meetingRec = false;
+        return false;
+    }
+    g_overlayText = L"Meeting recording";
+    g_liveText.clear();
+    SetTimer(g_hwnd, IDT_OVERLAY, 550, nullptr);
+    ShowOverlay(true);
+    InvalidateRect(g_overlay, nullptr, FALSE);
+    Log("meeting recording started");
+    return true;
+}
+static void StopMeeting() {
+    if (!g_meetingRec) return;
+    g_meetingRec = false;
+    std::vector<float> mic;
+    StopWaveCapture(mic);
+    InterlockedExchange(&g_sysRun, 0);
+    if (g_sysThread) {
+        WaitForSingleObject(g_sysThread, 3000);
+        CloseHandle(g_sysThread);
+        g_sysThread = nullptr;
+    }
+    std::vector<float> sys;
+    EnterCriticalSection(&g_sysCs);
+    sys.swap(g_sysSamples);
+    LeaveCriticalSection(&g_sysCs);
+    KillTimer(g_hwnd, IDT_OVERLAY);
+    g_overlayText.clear();
+    ShowOverlay(false);
+    if (mic.empty() && sys.empty()) { Log("meeting stopped with no audio captured"); return; }
+    std::wstring id = TimestampId();
+    auto* job = new MeetingJob();
+    job->id = id;
+    job->mdPath = g_cfg.meetingsDir + L"\\meeting-" + id + L".md";
+    if (!mic.empty()) {
+        job->micPath = g_cfg.meetingsDir + L"\\meeting-" + id + L"-mic.wav";
+        WriteWav16k(job->micPath, mic);
+    }
+    if (!sys.empty()) {
+        job->sysPath = g_cfg.meetingsDir + L"\\meeting-" + id + L"-system.wav";
+        WriteWav16k(job->sysPath, sys);
+    }
+    HANDLE h = CreateThread(nullptr, 0, MeetingWorkerProc, job, 0, nullptr);
+    if (!h) {
+        Log("meeting: failed to start transcription worker");
+        delete job;
+        return;
+    }
+    CloseHandle(h);
+    Log("meeting stopped, transcribing in background");
+}
+// --- annotate: draw over the screen while talking ---
+static HWND g_annotWnd = nullptr;
+static HBITMAP g_annotBmp = nullptr;
+static HDC g_annotMem = nullptr;
+static int g_annotW = 0, g_annotH = 0;
+static std::vector<std::vector<POINT>> g_strokes;
+static std::vector<POINT> g_curStroke;
+static bool g_annotDrawing = false;
+static bool g_annotMic = false;
+static volatile LONG g_annotWorkerDone = 0;
+static std::wstring g_lastAnnotMd;
+static bool SaveBitmapAsBmp(HBITMAP bmp, const std::wstring& path) {
+    BITMAP bm{};
+    if (!GetObjectW(bmp, sizeof(bm), &bm)) return false;
+    HDC screen = GetDC(nullptr);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = bm.bmWidth;
+    info.bmiHeader.biHeight = bm.bmHeight;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    size_t rowBytes = ((size_t)bm.bmWidth * 32 + 31) / 32 * 4;
+    std::vector<unsigned char> bits(rowBytes * bm.bmHeight, 0);
+    int lines = GetDIBits(screen, bmp, 0, bm.bmHeight, bits.data(), &info, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, screen);
+    if (lines <= 0) return false;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) return false;
+    BITMAPFILEHEADER fh{};
+    fh.bfType = 0x4D42;
+    fh.bfSize = (DWORD)(sizeof(fh) + sizeof(BITMAPINFOHEADER) + bits.size());
+    fh.bfOffBits = sizeof(fh) + sizeof(BITMAPINFOHEADER);
+    fwrite(&fh, 1, sizeof(fh), f);
+    fwrite(&info.bmiHeader, 1, sizeof(BITMAPINFOHEADER), f);
+    fwrite(bits.data(), 1, bits.size(), f);
+    fclose(f);
+    return true;
+}
+struct AnnotJob { std::wstring mdPath, bmpPath, wavPath; std::vector<float> samples; };
+static DWORD WINAPI AnnotWorkerProc(LPVOID param) {
+    auto* job = (AnnotJob*)param;
+    std::wstring text;
+    if (!job->samples.empty()) {
+        EnsureDir(g_cfg.cacheDir);
+        WriteWav16k(job->wavPath, job->samples);
+        TranscribeViaSelf(job->wavPath, g_cfg.neuralEngine, text);
+        DeleteFileW(job->wavPath.c_str());
+    }
+    std::wstring bmpName = job->bmpPath;
+    size_t p = bmpName.find_last_of(L"\\/");
+    if (p != std::wstring::npos) bmpName = bmpName.substr(p + 1);
+    std::wstring content = L"Annotate\n\n" + text + L"\n\nImage: " + bmpName + L"\n";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, job->mdPath.c_str(), L"wb") == 0 && f) {
+        std::string bytes = Narrow(content);
+        fwrite(bytes.c_str(), 1, bytes.size(), f);
+        fclose(f);
+    }
+    g_lastAnnotMd = job->mdPath;
+    InterlockedExchange(&g_annotWorkerDone, 1);
+    if (g_hwnd) PostMessageW(g_hwnd, WM_ANNOTATE_DONE, 0, (LPARAM)new std::wstring(job->mdPath));
+    delete job;
+    return 0;
+}
+static void FinishAnnotate(bool cancel);
+static LRESULT CALLBACK AnnotProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        if (g_annotMem && g_annotBmp) {
+            HDC mem = CreateCompatibleDC(hdc);
+            HGDIOBJ old = SelectObject(mem, g_annotBmp);
+            BitBlt(hdc, 0, 0, g_annotW, g_annotH, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteDC(mem);
+        }
+        HPEN pen = CreatePen(PS_SOLID, 5, RGB(255, 45, 61));
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        for (auto& s : g_strokes)
+            if (s.size() > 1) Polyline(hdc, s.data(), (int)s.size());
+        if (g_curStroke.size() > 1) Polyline(hdc, g_curStroke.data(), (int)g_curStroke.size());
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBrush);
+        DeleteObject(pen);
+        HBRUSH dark = CreateSolidBrush(RGB(20, 20, 26));
+        RECT hr{12, 12, 460, 44};
+        FillRect(hdc, &hr, dark);
+        DeleteObject(dark);
+        HFONT font = CreateFontW(-18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                 DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ oldFont = SelectObject(hdc, font);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(245, 245, 248));
+        DrawTextW(hdc, L"Draw here. Enter saves with the voice note. Esc cancels.",
+                  -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, oldFont);
+        DeleteObject(font);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+        g_annotDrawing = true;
+        g_curStroke.clear();
+        g_curStroke.push_back({(LONG)LOWORD(lp), (LONG)HIWORD(lp)});
+        SetCapture(hwnd);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (g_annotDrawing) {
+            POINT pt{(LONG)LOWORD(lp), (LONG)HIWORD(lp)};
+            if (g_curStroke.empty() || g_curStroke.back().x != pt.x || g_curStroke.back().y != pt.y) {
+                g_curStroke.push_back(pt);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (g_annotDrawing) {
+            g_annotDrawing = false;
+            if (g_curStroke.size() > 1) g_strokes.push_back(g_curStroke);
+            g_curStroke.clear();
+            ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) { FinishAnnotate(true); return 0; }
+        if (wp == VK_RETURN) { FinishAnnotate(false); return 0; }
+        return 0;
+    case WM_DESTROY:
+        g_annotWnd = nullptr;
+        if (g_annotMem) { DeleteDC(g_annotMem); g_annotMem = nullptr; }
+        if (g_annotBmp) { DeleteObject(g_annotBmp); g_annotBmp = nullptr; }
+        g_strokes.clear();
+        g_curStroke.clear();
+        g_annotDrawing = false;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static bool StartAnnotate() {
+    if (g_annotWnd) return false;
+    if (g_listening) CancelListening();
+    EnsureDir(g_cfg.annotationsDir);
+    EnsureDir(g_cfg.cacheDir);
+    HDC screen = GetDC(nullptr);
+    int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    g_annotW = w; g_annotH = h;
+    g_annotBmp = CreateCompatibleBitmap(screen, w, h);
+    g_annotMem = CreateCompatibleDC(screen);
+    SelectObject(g_annotMem, g_annotBmp);
+    BitBlt(g_annotMem, 0, 0, w, h, screen, x, y, SRCCOPY);
+    ReleaseDC(nullptr, screen);
+    g_strokes.clear();
+    g_curStroke.clear();
+    InterlockedExchange(&g_annotWorkerDone, 0);
+    g_annotWnd = CreateWindowExW(WS_EX_TOPMOST, L"LilyAnnotateWindow", L"", WS_POPUP,
+                                 x, y, w, h, nullptr, nullptr, g_hInst, nullptr);
+    if (!g_annotWnd) {
+        if (g_annotMem) { DeleteDC(g_annotMem); g_annotMem = nullptr; }
+        if (g_annotBmp) { DeleteObject(g_annotBmp); g_annotBmp = nullptr; }
+        return false;
+    }
+    if (!g_headless) {
+        ShowWindow(g_annotWnd, SW_SHOW);
+        SetForegroundWindow(g_annotWnd);
+        UpdateWindow(g_annotWnd);
+    }
+    g_annotMic = StartWaveCapture();
+    if (!g_annotMic) Log("annotate: mic capture failed, drawing without audio");
+    return true;
+}
+static void FinishAnnotate(bool cancel) {
+    if (!g_annotWnd) return;
+    HWND hwnd = g_annotWnd;
+    std::vector<float> samples;
+    if (g_annotMic) {
+        StopWaveCapture(samples);
+        g_annotMic = false;
+    }
+    auto* job = new AnnotJob();
+    if (!cancel) {
+        HPEN pen = CreatePen(PS_SOLID, 5, RGB(255, 45, 61));
+        HGDIOBJ oldPen = SelectObject(g_annotMem, pen);
+        HGDIOBJ oldBrush = SelectObject(g_annotMem, GetStockObject(NULL_BRUSH));
+        for (auto& s : g_strokes)
+            if (s.size() > 1) Polyline(g_annotMem, s.data(), (int)s.size());
+        SelectObject(g_annotMem, oldPen);
+        SelectObject(g_annotMem, oldBrush);
+        DeleteObject(pen);
+        std::wstring id = TimestampId();
+        job->bmpPath = g_cfg.annotationsDir + L"\\annotate-" + id + L".bmp";
+        job->mdPath = g_cfg.annotationsDir + L"\\annotate-" + id + L".md";
+        job->wavPath = g_cfg.cacheDir + L"\\annotate-" + id + L".wav";
+        job->samples = samples;
+        SaveBitmapAsBmp(g_annotBmp, job->bmpPath);
+    }
+    DestroyWindow(hwnd);
+    if (cancel) {
+        delete job;
+        return;
+    }
+    HANDLE h = CreateThread(nullptr, 0, AnnotWorkerProc, job, 0, nullptr);
+    if (!h) {
+        Log("annotate: failed to start worker");
+        delete job;
+        return;
+    }
+    CloseHandle(h);
+}
+
+// main settings window -------------------------------------------------------------
+static HWND g_mainWnd = nullptr;
+static int g_uiPage = 0;
+static bool g_capturingHotkey = false;
+static HFONT g_uiFont = nullptr, g_uiFontSmall = nullptr, g_uiFontTitle = nullptr;
+static std::vector<HWND> g_pgCtrl[6];
+static std::vector<std::wstring> g_meetingListIds;
+enum UiId : UINT {
+    IDC_TAP = 4101, IDC_RESTORE, IDC_APPEND, IDC_TESTMIC, IDC_OPENCONFIG,
+    IDC_HISTSEARCH, IDC_HISTLIST, IDC_REFRESH, IDC_OPENHISTORY,
+    IDC_SPOKEN, IDC_FILLERS, IDC_CAPS, IDC_OPENREPL, IDC_OPENVOCAB, IDC_SCRIPTEDIT,
+    IDC_ENGSAPI, IDC_ENGNEURAL, IDC_FETCHNEURAL, IDC_OPENMODELS,
+    IDC_MEETINGBTN, IDC_OPENMEET, IDC_MEETLIST,
+    IDC_CAPTURE, IDC_API, IDC_APIPORT, IDC_SAVE,
+};
+static std::wstring HotkeyName(int vk) {
+    if (vk >= VK_F1 && vk <= VK_F12) return L"F" + std::to_wstring(vk - VK_F1 + 1);
+    struct { int vk; const wchar_t* name; } m[] = {
+        {VK_SPACE, L"Space"}, {VK_RCONTROL, L"Right Ctrl"}, {VK_LCONTROL, L"Left Ctrl"},
+        {VK_RMENU, L"Right Alt"}, {VK_LMENU, L"Left Alt"}, {VK_CAPITAL, L"Caps Lock"},
+        {VK_INSERT, L"Insert"}, {VK_DELETE, L"Delete"}, {VK_HOME, L"Home"}, {VK_END, L"End"},
+        {VK_PRIOR, L"Page Up"}, {VK_NEXT, L"Page Down"}, {VK_PAUSE, L"Pause"},
+    };
+    for (auto& e : m) if (e.vk == vk) return e.name;
+    if (vk > 0 && vk < 0x10000) {
+        wchar_t b[4] = {(wchar_t)vk, 0, 0, 0};
+        return b;
+    }
+    return L"F9";
+}
+static void SaveConfigToFile() {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, g_cfg.configPath.c_str(), L"w") != 0 || !f) return;
+    fprintf(f, "; Lily settings. Edited from the settings window or by hand.\n");
+    fprintf(f, "hotkey=%s\n", Narrow(HotkeyName(g_cfg.hotkeyVk)).c_str());
+    fprintf(f, "mode=%s\n", g_cfg.tapMode ? "tap" : "hold");
+    fprintf(f, "engine=%s\n", g_cfg.neuralEngine ? "neural" : "sapi");
+    fprintf(f, "restore_clipboard=%d\n", (int)g_cfg.restoreClip);
+    fprintf(f, "append_space=%d\n", (int)g_cfg.appendSpace);
+    fprintf(f, "spoken_punctuation=%d\n", (int)g_cfg.spokenPunct);
+    fprintf(f, "remove_fillers=%d\n", (int)g_cfg.removeFillers);
+    fprintf(f, "smart_capitalize=%d\n", (int)g_cfg.smartCaps);
+    fprintf(f, "settle_ms=%d\n", g_cfg.settleMs);
+    fprintf(f, "api_enabled=%d\n", (int)g_cfg.apiEnabled);
+    fprintf(f, "api_port=%d\n", g_cfg.apiPort);
+    fprintf(f, "neural_threads=%d\n", g_cfg.neuralThreads);
+    fprintf(f, "neural_language=%s\n", g_cfg.neuralLanguage.c_str());
+    if (!g_cfg.neuralModelDir.empty())
+        fprintf(f, "neural_model_dir=%s\n", Narrow(g_cfg.neuralModelDir).c_str());
+    if (!g_cfg.ffmpegPath.empty())
+        fprintf(f, "ffmpeg_path=%s\n", Narrow(g_cfg.ffmpegPath).c_str());
+    if (!g_cfg.scriptCmd.empty())
+        fprintf(f, "script=%s\n", Narrow(g_cfg.scriptCmd).c_str());
+    fclose(f);
+}
+static HWND MakeUiCtrl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style,
+                       int x, int y, int w, int h, UINT id, int page) {
+    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+                             x, y, w, h, parent, (HMENU)(uintptr_t)id, g_hInst, nullptr);
+    if (c && g_uiFont) SendMessageW(c, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+    if (c) g_pgCtrl[page].push_back(c);
+    return c;
+}
+static void SyncControlsFromCfg() {
+    if (!g_mainWnd) return;
+    auto chk = [&](UINT id, bool on) {
+        HWND c = GetDlgItem(g_mainWnd, id);
+        if (c) SendMessageW(c, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+    };
+    chk(IDC_TAP, g_cfg.tapMode);
+    chk(IDC_RESTORE, g_cfg.restoreClip);
+    chk(IDC_APPEND, g_cfg.appendSpace);
+    chk(IDC_SPOKEN, g_cfg.spokenPunct);
+    chk(IDC_FILLERS, g_cfg.removeFillers);
+    chk(IDC_CAPS, g_cfg.smartCaps);
+    chk(IDC_API, g_cfg.apiEnabled);
+    chk(IDC_ENGSAPI, !g_cfg.neuralEngine);
+    chk(IDC_ENGNEURAL, g_cfg.neuralEngine);
+    HWND port = GetDlgItem(g_mainWnd, IDC_APIPORT);
+    if (port) {
+        wchar_t b[16];
+        _snwprintf_s(b, 16, _TRUNCATE, L"%d", g_cfg.apiPort);
+        SetWindowTextW(port, b);
+    }
+    HWND script = GetDlgItem(g_mainWnd, IDC_SCRIPTEDIT);
+    if (script && GetWindowTextLengthW(script) == 0) SetWindowTextW(script, g_cfg.scriptCmd.c_str());
+    HWND cap = GetDlgItem(g_mainWnd, IDC_CAPTURE);
+    if (cap && !g_capturingHotkey) {
+        std::wstring t = L"Hotkey: " + HotkeyName(g_cfg.hotkeyVk);
+        SetWindowTextW(cap, t.c_str());
+    }
+    HWND meet = GetDlgItem(g_mainWnd, IDC_MEETINGBTN);
+    if (meet) SetWindowTextW(meet, g_meetingRec ? L"Stop meeting" : L"Start meeting");
+}
+static void GatherControlsToCfg() {
+    if (!g_mainWnd) return;
+    auto get = [&](UINT id) {
+        HWND c = GetDlgItem(g_mainWnd, id);
+        return c ? (SendMessageW(c, BM_GETCHECK, 0, 0) == BST_CHECKED) : false;
+    };
+    g_cfg.tapMode = get(IDC_TAP);
+    g_cfg.restoreClip = get(IDC_RESTORE);
+    g_cfg.appendSpace = get(IDC_APPEND);
+    g_cfg.spokenPunct = get(IDC_SPOKEN);
+    g_cfg.removeFillers = get(IDC_FILLERS);
+    g_cfg.smartCaps = get(IDC_CAPS);
+    g_cfg.apiEnabled = get(IDC_API);
+    HWND port = GetDlgItem(g_mainWnd, IDC_APIPORT);
+    if (port) {
+        wchar_t b[32]{};
+        GetWindowTextW(port, b, 32);
+        int v = _wtoi(b);
+        if (v >= 1024 && v <= 65535) g_cfg.apiPort = v;
+    }
+    HWND script = GetDlgItem(g_mainWnd, IDC_SCRIPTEDIT);
+    if (script) {
+        int n = GetWindowTextLengthW(script);
+        if (n > 0) {
+            std::wstring s((size_t)n + 1, L'\0');
+            GetWindowTextW(script, s.data(), n + 1);
+            s.resize((size_t)n);
+            g_cfg.scriptCmd = TrimW(s);
+        } else g_cfg.scriptCmd.clear();
+    }
+}
+static void SwitchPage(int page) {
+    g_uiPage = page;
+    for (int p = 0; p < 6; p++)
+        for (HWND c : g_pgCtrl[p]) ShowWindow(c, (p == page) ? SW_SHOW : SW_HIDE);
+    if (page == 1 && g_mainWnd) {
+        g_histSearch = GetDlgItem(g_mainWnd, IDC_HISTSEARCH);
+        g_histText = GetDlgItem(g_mainWnd, IDC_HISTLIST);
+        RefreshHistoryView();
+    }
+    if (page == 4 && g_mainWnd) {
+        HWND lb = GetDlgItem(g_mainWnd, IDC_MEETLIST);
+        if (lb) {
+            SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+            g_meetingListIds.clear();
+            auto entries = LoadEntries();
+            for (size_t i = entries.size(); i-- > 0;) {
+                if (entries[i].kind != "meeting") continue;
+                std::wstring row = Wide(entries[i].id + "  " + entries[i].timestamp + "  " + entries[i].title);
+                SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)row.c_str());
+                g_meetingListIds.push_back(Wide(entries[i].id));
+            }
+        }
+    }
+    SyncControlsFromCfg();
+    if (g_mainWnd) InvalidateRect(g_mainWnd, nullptr, FALSE);
+}
+static void UiDrawText(HDC hdc, const std::wstring& text, int x, int y, int w, int h,
+                       HFONT font, COLORREF color, DWORD flags = DT_LEFT | DT_WORDBREAK) {
+    HFONT old = (HFONT)SelectObject(hdc, font ? font : g_uiFont);
+    SetTextColor(hdc, color);
+    SetBkMode(hdc, TRANSPARENT);
+    RECT rc{x, y, x + w, y + h};
+    DrawTextW(hdc, text.c_str(), -1, &rc, flags);
+    SelectObject(hdc, old);
+}
+static void UiCard(HDC hdc, int x, int y, int w, int h) {
+    HRGN rgn = CreateRoundRectRgn(x, y, x + w, y + h, 18, 18);
+    HBRUSH fill = CreateSolidBrush(RGB(34, 34, 42));
+    FillRgn(hdc, rgn, fill);
+    DeleteObject(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(52, 52, 62));
+    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    RoundRect(hdc, x, y, x + w, y + h, 18, 18);
+    SelectObject(hdc, oldPen);
+    SelectObject(hdc, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(rgn);
+}
+static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        g_uiFont = CreateFontW(-19, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                               DEFAULT_PITCH, L"Segoe UI");
+        g_uiFontSmall = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                    DEFAULT_PITCH, L"Segoe UI");
+        g_uiFontTitle = CreateFontW(-30, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                    DEFAULT_PITCH, L"Segoe UI");
+        const DWORD chk = BS_AUTOCHECKBOX;
+        // page 0: dictate
+        MakeUiCtrl(hwnd, L"BUTTON", L"Tap to talk (press the hotkey once to start, again to stop)", chk, 262, 196, 660, 28, IDC_TAP, 0);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Restore the clipboard after paste", chk, 262, 232, 660, 28, IDC_RESTORE, 0);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Add a trailing space after dictation", chk, 262, 268, 660, 28, IDC_APPEND, 0);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Start dictation", BS_OWNERDRAW, 262, 330, 230, 46, IDC_TESTMIC, 0);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Open lily.ini", BS_OWNERDRAW, 512, 330, 220, 46, IDC_OPENCONFIG, 0);
+        // page 1: history
+        MakeUiCtrl(hwnd, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 262, 124, 688, 34, IDC_HISTSEARCH, 1);
+        MakeUiCtrl(hwnd, L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 262, 172, 688, 380, IDC_HISTLIST, 1);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Refresh", BS_OWNERDRAW, 262, 568, 170, 42, IDC_REFRESH, 1);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Open history.txt", BS_OWNERDRAW, 452, 568, 210, 42, IDC_OPENHISTORY, 1);
+        // page 2: output
+        MakeUiCtrl(hwnd, L"BUTTON", L"Spoken punctuation (period, comma, new line)", chk, 262, 132, 660, 28, IDC_SPOKEN, 2);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Remove filler words (um, uh)", chk, 262, 168, 660, 28, IDC_FILLERS, 2);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Capitalize sentence starts and the word I", chk, 262, 204, 660, 28, IDC_CAPS, 2);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Open replacements.txt", BS_OWNERDRAW, 262, 356, 260, 44, IDC_OPENREPL, 2);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Open vocabulary.txt", BS_OWNERDRAW, 542, 356, 240, 44, IDC_OPENVOCAB, 2);
+        MakeUiCtrl(hwnd, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 262, 466, 688, 32, IDC_SCRIPTEDIT, 2);
+        // page 3: engines
+        MakeUiCtrl(hwnd, L"BUTTON", L"SAPI (Windows built in, tiny footprint)", BS_AUTORADIOBUTTON | WS_GROUP, 262, 150, 560, 30, IDC_ENGSAPI, 3);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Neural Whisper (sherpa-onnx, loads on first use)", BS_AUTORADIOBUTTON, 262, 190, 640, 30, IDC_ENGNEURAL, 3);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Download neural files", BS_OWNERDRAW, 262, 362, 280, 46, IDC_FETCHNEURAL, 3);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Open models folder", BS_OWNERDRAW, 562, 362, 230, 46, IDC_OPENMODELS, 3);
+        // page 4: meetings
+        MakeUiCtrl(hwnd, L"BUTTON", L"Start meeting", BS_OWNERDRAW, 262, 140, 280, 48, IDC_MEETINGBTN, 4);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Open meetings folder", BS_OWNERDRAW, 562, 140, 250, 48, IDC_OPENMEET, 4);
+        MakeUiCtrl(hwnd, L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 262, 214, 688, 340, IDC_MEETLIST, 4);
+        // page 5: settings
+        MakeUiCtrl(hwnd, L"BUTTON", L"Hotkey: F9", BS_OWNERDRAW, 262, 150, 320, 46, IDC_CAPTURE, 5);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Run the local HTTP API (127.0.0.1)", chk, 262, 232, 560, 28, IDC_API, 5);
+        MakeUiCtrl(hwnd, L"EDIT", L"17890", WS_BORDER | ES_AUTOHSCROLL, 262, 278, 140, 32, IDC_APIPORT, 5);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Save settings", BS_OWNERDRAW, 262, 344, 230, 46, IDC_SAVE, 5);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(27, 27, 33));
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg);
+        HBRUSH side = CreateSolidBrush(RGB(20, 20, 25));
+        RECT sr{0, 0, 222, rc.bottom};
+        FillRect(hdc, &sr, side);
+        DeleteObject(side);
+        HBRUSH dot = CreateSolidBrush(RGB(255, 45, 61));
+        HGDIOBJ oldDot = SelectObject(hdc, dot);
+        Ellipse(hdc, 28, 36, 46, 54);
+        SelectObject(hdc, oldDot);
+        DeleteObject(dot);
+        UiDrawText(hdc, L"Lily", 60, 28, 150, 40, g_uiFontTitle, RGB(240, 240, 245), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        UiDrawText(hdc, Narrow(kVersion).empty() ? L"" : (std::wstring(L"v") + kVersion + L" - local dictation"),
+                   60, 68, 160, 22, g_uiFontSmall, RGB(140, 140, 152), DT_LEFT | DT_SINGLELINE);
+        const wchar_t* nav[] = {L"Dictate", L"History", L"Output", L"Engines", L"Meetings", L"Settings"};
+        for (int i = 0; i < 6; i++) {
+            int y = 132 + i * 48;
+            if (i == g_uiPage) {
+                HRGN rgn = CreateRoundRectRgn(16, y - 6, 206, y + 34, 12, 12);
+                HBRUSH fill = CreateSolidBrush(RGB(44, 44, 54));
+                FillRgn(hdc, rgn, fill);
+                DeleteObject(fill);
+                DeleteObject(rgn);
+            }
+            UiDrawText(hdc, nav[i], 44, y, 160, 28, g_uiFont, i == g_uiPage ? RGB(240, 240, 245) : RGB(170, 170, 182),
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        const wchar_t* titles[] = {L"Dictate", L"History", L"Output steps", L"Engines", L"Meetings", L"Settings"};
+        const wchar_t* subs[] = {
+            L"Hold the hotkey, talk, let go. Text lands at the cursor.",
+            L"Every dictation, newest at the bottom. Type to filter.",
+            L"Clean the text up before it is pasted. Runs in this order.",
+            L"Pick the recognizer. Neural loads on first use only.",
+            L"Mic and system audio, transcribed when you stop.",
+            L"Hotkey, API, and the things saved in lily.ini."};
+        UiDrawText(hdc, titles[g_uiPage], 250, 34, 700, 42, g_uiFontTitle, RGB(240, 240, 245), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        UiDrawText(hdc, subs[g_uiPage], 250, 78, 700, 24, g_uiFontSmall, RGB(150, 150, 162), DT_LEFT | DT_SINGLELINE);
+        if (g_uiPage == 0) {
+            UiCard(hdc, 250, 118, 700, 62);
+            std::wstring line1 = std::wstring(L"Engine: ") +
+                (g_cfg.neuralEngine ? L"Neural Whisper (sherpa-onnx)" : L"SAPI (Windows built in)");
+            std::wstring line2 = L"Hotkey: " + HotkeyName(g_cfg.hotkeyVk) +
+                (g_cfg.tapMode ? L" (tap to start and stop)" : L" (hold to talk)");
+            UiDrawText(hdc, line1, 274, 130, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, line2, 274, 156, 650, 26, g_uiFontSmall, RGB(160, 160, 174), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, L"Idle footprint stays small. The neural engine loads on first use and is freed back to the OS only when Lily exits.",
+                       262, 400, 688, 52, g_uiFontSmall, RGB(150, 150, 162));
+            UiDrawText(hdc, L"Esc while the hotkey is held throws the current dictation away. Ctrl+Alt+V pastes the last one again. Ctrl+Alt+M toggles a meeting. Ctrl+Alt+A opens annotate.",
+                       262, 458, 688, 52, g_uiFontSmall, RGB(150, 150, 162));
+        } else if (g_uiPage == 2) {
+            UiCard(hdc, 250, 252, 700, 92);
+            UiDrawText(hdc, L"replacements.txt holds one rule per line: from => to. vocabulary.txt is the same format, for names the recognizer keeps misspelling. A file called replacements-chrome.exe.txt only applies while Chrome has focus.",
+                       274, 264, 652, 72, g_uiFontSmall, RGB(180, 180, 192));
+            UiDrawText(hdc, L"Script step (runs last, stdin in, stdout out):", 262, 432, 688, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_SINGLELINE);
+        } else if (g_uiPage == 3) {
+            UiCard(hdc, 250, 244, 700, 96);
+            std::wstring dll = g_cfg.exeDir + L"\\sherpa\\sherpa-onnx-c-api.dll";
+            std::wstring enc = g_cfg.neuralModelDir + L"\\tiny.en-encoder.int8.onnx";
+            std::wstring s1 = FileExistsW(dll) ? L"Runtime: sherpa-onnx DLL found." : L"Runtime: missing. Use Download neural files below.";
+            std::wstring s2 = FileExistsW(enc) ? L"Model: Whisper tiny.en int8 found." : L"Model: missing. Use Download neural files below.";
+            UiDrawText(hdc, s1, 274, 258, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, s2, 274, 288, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, L"Model folder: " + g_cfg.neuralModelDir, 274, 318, 650, 22, g_uiFontSmall, RGB(150, 150, 162), DT_LEFT | DT_SINGLELINE);
+        } else if (g_uiPage == 5) {
+            UiCard(hdc, 250, 404, 700, 64);
+            UiDrawText(hdc, L"API port changes need a restart. Engine, hotkey, and output settings apply right away. Save writes everything to lily.ini.",
+                       274, 416, 652, 44, g_uiFontSmall, RGB(180, 180, 192));
+            UiDrawText(hdc, L"Port:", 262, 282, 50, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_DRAWITEM: {
+        auto* dis = (DRAWITEMSTRUCT*)lp;
+        if (dis->CtlType != ODT_BUTTON) return TRUE;
+        HDC hdc = dis->hDC;
+        RECT rc = dis->rcItem;
+        HRGN rgn = CreateRoundRectRgn(rc.left, rc.top, rc.right, rc.bottom, 12, 12);
+        HBRUSH fill = CreateSolidBrush((dis->itemState & ODS_SELECTED) ? RGB(58, 58, 72) : RGB(42, 42, 52));
+        FillRgn(hdc, rgn, fill);
+        DeleteObject(fill);
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(66, 66, 78));
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 12, 12);
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBrush);
+        DeleteObject(pen);
+        DeleteObject(rgn);
+        wchar_t buf[256]{};
+        GetWindowTextW(dis->hwndItem, buf, 256);
+        HFONT oldFont = (HFONT)SelectObject(hdc, g_uiFont);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(240, 240, 245));
+        DrawTextW(hdc, buf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, oldFont);
+        return TRUE;
+    }
+    case WM_COMMAND: {
+        UINT id = LOWORD(wp);
+        UINT code = HIWORD(wp);
+        if (id == IDC_HISTSEARCH && code == EN_CHANGE) { RefreshHistoryView(); return 0; }
+        if (id == IDC_MEETLIST && code == LBN_DBLCLK) {
+            LRESULT sel = SendMessageW((HWND)lp, LB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < (LRESULT)g_meetingListIds.size()) {
+                std::wstring path = g_cfg.meetingsDir + L"\\" + g_meetingListIds[(size_t)sel] + L".md";
+                ShellExecuteW(hwnd, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            return 0;
+        }
+        if (code != BN_CLICKED) return 0;
+        switch (id) {
+        case IDC_TAP: g_cfg.tapMode = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
+        case IDC_RESTORE: g_cfg.restoreClip = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
+        case IDC_APPEND: g_cfg.appendSpace = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
+        case IDC_SPOKEN: g_cfg.spokenPunct = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
+        case IDC_FILLERS: g_cfg.removeFillers = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
+        case IDC_CAPS: g_cfg.smartCaps = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
+        case IDC_API: g_cfg.apiEnabled = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
+        case IDC_ENGSAPI: g_cfg.neuralEngine = false; Log("engine set to sapi"); InvalidateRect(hwnd, nullptr, FALSE); break;
+        case IDC_ENGNEURAL: g_cfg.neuralEngine = true; Log("engine set to neural"); InvalidateRect(hwnd, nullptr, FALSE); break;
+        case IDC_TESTMIC:
+            if (g_listening && !g_finishing) PostMessageW(g_hwnd, WM_FINISH_LISTEN, 0, 0);
+            else if (!g_listening && !g_finishing) StartListening();
+            break;
+        case IDC_OPENCONFIG:
+            ShellExecuteW(hwnd, L"open", g_cfg.configPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case IDC_REFRESH:
+            g_histSearch = GetDlgItem(hwnd, IDC_HISTSEARCH);
+            g_histText = GetDlgItem(hwnd, IDC_HISTLIST);
+            RefreshHistoryView();
+            break;
+        case IDC_OPENHISTORY: {
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, g_cfg.historyPath.c_str(), L"a") == 0 && f) fclose(f);
+            ShellExecuteW(hwnd, L"open", g_cfg.historyPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        }
+        case IDC_OPENREPL:
+        case IDC_OPENVOCAB: {
+            std::wstring pth = (id == IDC_OPENREPL) ? g_cfg.replacementsPath : g_cfg.vocabPath;
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, pth.c_str(), L"a") == 0 && f) fclose(f);
+            ShellExecuteW(hwnd, L"open", pth.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        }
+        case IDC_FETCHNEURAL: {
+            std::wstring cmd = L"powershell.exe -ExecutionPolicy Bypass -NoExit -File \"" +
+                               g_cfg.exeDir + L"\\fetch-neural.ps1\"";
+            STARTUPINFOW si{}; si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE,
+                               nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            } else Log("fetch-neural.ps1 launch failed");
+            break;
+        }
+        case IDC_OPENMODELS:
+            ShellExecuteW(hwnd, L"open", g_cfg.neuralModelDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case IDC_MEETINGBTN:
+            if (g_meetingRec) StopMeeting(); else StartMeeting();
+            SetWindowTextW((HWND)lp, g_meetingRec ? L"Stop meeting" : L"Start meeting");
+            break;
+        case IDC_OPENMEET:
+            EnsureDir(g_cfg.meetingsDir);
+            ShellExecuteW(hwnd, L"open", g_cfg.meetingsDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case IDC_CAPTURE:
+            g_capturingHotkey = true;
+            SetWindowTextW((HWND)lp, L"Press a key... (Esc cancels)");
+            SetFocus(hwnd);
+            break;
+        case IDC_SAVE:
+            GatherControlsToCfg();
+            SaveConfigToFile();
+            Log("settings saved from main window");
+            ShowBalloon(L"Settings saved to lily.ini");
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (g_capturingHotkey) {
+            if (wp == VK_ESCAPE) {
+                g_capturingHotkey = false;
+                SyncControlsFromCfg();
+                return 0;
+            }
+            if (wp == VK_CONTROL || wp == VK_LCONTROL || wp == VK_RCONTROL ||
+                wp == VK_MENU || wp == VK_LMENU || wp == VK_RMENU ||
+                wp == VK_SHIFT || wp == VK_LSHIFT || wp == VK_RSHIFT ||
+                wp == VK_LWIN || wp == VK_RWIN)
+                return 0;
+            g_cfg.hotkeyVk = (int)wp;
+            g_capturingHotkey = false;
+            SyncControlsFromCfg();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            Log("hotkey changed in settings");
+            return 0;
+        }
+        break;
+    case WM_LBUTTONDOWN: {
+        int x = (int)LOWORD(lp), y = (int)HIWORD(lp);
+        if (x >= 16 && x <= 206) {
+            for (int i = 0; i < 6; i++) {
+                int ny = 132 + i * 48;
+                if (y >= ny - 6 && y <= ny + 34) { SwitchPage(i); break; }
+            }
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE);
+        return 0;
+    case WM_DESTROY:
+        g_mainWnd = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void ShowMainWindow() {
+    if (g_mainWnd) {
+        if (!g_headless) {
+            ShowWindow(g_mainWnd, SW_RESTORE);
+            SetForegroundWindow(g_mainWnd);
+        }
+        SwitchPage(g_uiPage);
+        return;
+    }
+    g_mainWnd = CreateWindowExW(0, L"LilyMainWindow", L"Lily - settings",
+                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 1020, 680,
+                                nullptr, nullptr, g_hInst, nullptr);
+    if (!g_mainWnd) return;
+    SwitchPage(0);
+    if (!g_headless) {
+        ShowWindow(g_mainWnd, SW_SHOW);
+        SetForegroundWindow(g_mainWnd);
+    }
+}
+
+// tray -------------------------------------------------------------------------
+static void AddTray() {
+    memset(&g_nid, 0, sizeof(g_nid));
+    g_nid.cbSize = sizeof(g_nid);
+    g_nid.hWnd = g_hwnd; g_nid.uID = 1;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_nid.uCallbackMessage = WM_TRAY;
+    // Prefer our own icon (dark tile + recording dot) shipped beside the exe.
+    std::wstring icoPath = g_cfg.exeDir + L"\\lily.ico";
+    g_nid.hIcon = (HICON)LoadImageW(nullptr, icoPath.c_str(), IMAGE_ICON, 32, 32,
+                                    LR_LOADFROMFILE | LR_DEFAULTSIZE);
+    if (!g_nid.hIcon)
+        g_nid.hIcon = LoadIconW(nullptr, (LPCWSTR)(uintptr_t)32512); // IDI_APPLICATION
+    if (g_cfg.hotkeyVk >= VK_F1 && g_cfg.hotkeyVk <= VK_F12)
+        _snwprintf_s(g_nid.szTip, 128, _TRUNCATE, L"Lily - hold F%d to talk", g_cfg.hotkeyVk - VK_F1 + 1);
+    else
+        wcscpy_s(g_nid.szTip, L"Lily - hold your hotkey to talk");
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    g_trayAdded = true;
+    g_nid.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+}
+static void ShowTrayMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, IDM_OPEN_MAIN, L"Open Lily");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_enabled ? MF_CHECKED : 0), IDM_ENABLED, L"Dictation enabled (hold F9)");
+    AppendMenuW(m, MF_STRING | (g_cfg.restoreClip ? MF_CHECKED : 0), IDM_RESTORE_CLIP, L"Restore clipboard after paste");
+    AppendMenuW(m, MF_STRING | (g_cfg.tapMode ? MF_CHECKED : 0), IDM_TAP_MODE, L"Tap-to-talk (instead of hold)");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_lastDictation.empty() ? MF_GRAYED : 0), IDM_REPASTE_LAST, L"Re-paste last dictation (Ctrl+Alt+V)");
+    AppendMenuW(m, MF_STRING | (g_lastDictation.empty() ? MF_GRAYED : 0), IDM_COPY_LAST, L"Copy last dictation");
+    AppendMenuW(m, MF_STRING, IDM_HISTORY_VIEWER, L"History viewer (search)");
+    AppendMenuW(m, MF_STRING | (g_meetingRec ? MF_CHECKED : 0), IDM_MEETING,
+                g_meetingRec ? L"Stop meeting" : L"Start meeting (mic + system audio)");
+    AppendMenuW(m, MF_STRING, IDM_ANNOTATE, L"Annotate (draw + talk, Ctrl+Alt+A)");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_OPEN_HISTORY, L"Open history.txt");
+    AppendMenuW(m, MF_STRING, IDM_OPEN_CONFIG, L"Open lily.ini");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit Lily");
+    POINT pt{}; GetCursorPos(&pt);
+    SetForegroundWindow(g_hwnd);
+    TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, g_hwnd, nullptr);
+    DestroyMenu(m);
+}
+
+// main window -------------------------------------------------------------------
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_SAPI: {
+        // Window notification params are just the values we registered; the
+        // actual events (and results) are drained via GetEvents.
+        if (!g_ctx) return 0;
+        SPEVENT ev{};
+        ULONG fetched = 0;
+        while (SUCCEEDED(g_ctx->GetEvents(1, &ev, &fetched)) && fetched > 0) {
+            UINT evt = (UINT)ev.eEventId;
+            auto* res = (ev.elParamType == SPET_LPARAM_IS_OBJECT && ev.lParam)
+                            ? (ISpRecoResult*)ev.lParam : nullptr;
+            if (evt == SPEI_RECOGNITION && res) {
+                std::wstring t = ResultText(res);
+                if (g_transcribeMode && !t.empty()) Log(Narrow(t).c_str());
+                if (!t.empty()) {
+                    if (g_testMode) {
+                        printf("%s\n", Narrow(t).c_str()); fflush(stdout);
+                    } else if (g_listening || g_finishing) {
+                        if (!g_buffer.empty()) g_buffer += L' ';
+                        g_buffer += t;
+                        g_liveText.clear();
+                        if (g_overlay) InvalidateRect(g_overlay, nullptr, FALSE);
+                    }
+                }
+            } else if (evt == SPEI_HYPOTHESIS && res) {
+                if ((g_listening || g_finishing) && g_overlay) {
+                    g_liveText = ResultText(res);
+                    InvalidateRect(g_overlay, nullptr, FALSE);
+                }
+            }
+            if (res) res->Release();
+            if ((evt == SPEI_END_INPUT_STREAM || evt == SPEI_END_SR_STREAM) && g_transcribeMode) {
+                Log("transcribe: end-of-stream event");
+                PostQuitMessage(0);
+            }
+            ZeroMemory(&ev, sizeof(ev));
+            fetched = 0;
+        }
+        return 0;
+    }
+    case WM_START_LISTEN: StartListening(); return 0;
+    case WM_FINISH_LISTEN:
+        if (g_listening && !g_finishing) {
+            g_finishing = true;
+            if (g_testMode) { FinishListening(); }
+            else SetTimer(hwnd, IDT_FINISH, (UINT)g_cfg.settleMs, nullptr);
+        }
+        return 0;
+    case WM_CANCEL_LISTEN: CancelListening(); return 0;
+    case WM_REPASTE:
+        if (g_enabled && !g_listening && !g_lastDictation.empty()) PasteText(g_lastDictation);
+        return 0;
+    case WM_MEETING_TOGGLE:
+        if (g_meetingRec) StopMeeting(); else StartMeeting();
+        return 0;
+    case WM_ANNOTATE_TOGGLE:
+        if (g_annotWnd) FinishAnnotate(false); else StartAnnotate();
+        return 0;
+    case WM_MEETING_DONE:
+    case WM_ANNOTATE_DONE: {
+        auto* p = (std::wstring*)lp;
+        if (p) {
+            ShowBalloon(*p);
+            Log(Narrow(*p).c_str());
+            delete p;
+        }
+        return 0;
+    }
+    case WM_TIMER:
+        switch ((UINT_PTR)wp) {
+        case IDT_FINISH: FinishListening(); return 0;
+        case IDT_OVERLAY:
+            g_blinkOn = !g_blinkOn;
+            if (g_overlay) InvalidateRect(g_overlay, nullptr, FALSE);
+            return 0;
+        case IDT_RESTORE:
+            KillTimer(hwnd, IDT_RESTORE);
+            if (g_hasSavedClip && GetClipboardSequenceNumber() == g_clipSeqAfterPaste)
+                WriteClipboardText(g_savedClip);
+            g_hasSavedClip = false; g_savedClip.clear();
+            return 0;
+        case IDT_TEST_END: PostQuitMessage(0); return 0;
+        }
+        break;
+    case WM_TRAY:
+        if (lp == WM_CONTEXTMENU || lp == WM_RBUTTONUP) ShowTrayMenu();
+        else if (lp == WM_LBUTTONDBLCLK) ShowMainWindow();
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDM_ENABLED:
+            Log(g_enabled ? "disabled via tray" : "enabled via tray");
+            g_enabled = !g_enabled;
+            if (!g_enabled && g_listening) CancelListening();
+            return 0;
+        case IDM_RESTORE_CLIP:
+            g_cfg.restoreClip = !g_cfg.restoreClip;
+            return 0;
+        case IDM_TAP_MODE:
+            g_cfg.tapMode = !g_cfg.tapMode;
+            Log(g_cfg.tapMode ? "tap-to-talk on" : "hold-to-talk on");
+            return 0;
+        case IDM_REPASTE_LAST:
+            if (!g_lastDictation.empty()) PasteText(g_lastDictation);
+            return 0;
+        case IDM_COPY_LAST:
+            if (!g_lastDictation.empty()) WriteClipboardText(g_lastDictation);
+            return 0;
+        case IDM_HISTORY_VIEWER:
+            ShowHistoryViewer();
+            return 0;
+        case IDM_OPEN_MAIN:
+            ShowMainWindow();
+            return 0;
+        case IDM_MEETING:
+            if (g_meetingRec) StopMeeting(); else StartMeeting();
+            return 0;
+        case IDM_ANNOTATE:
+            if (g_annotWnd) FinishAnnotate(false); else StartAnnotate();
+            return 0;
+        case IDM_OPEN_HISTORY: {
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, g_cfg.historyPath.c_str(), L"a") == 0 && f) fclose(f);
+            ShellExecuteW(hwnd, L"open", g_cfg.historyPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
+        case IDM_OPEN_CONFIG:
+            ShellExecuteW(hwnd, L"open", g_cfg.configPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        case IDM_EXIT: PostQuitMessage(0); return 0;
+        }
+        break;
+    case WM_DESTROY:
+        if (g_hook) { UnhookWindowsHookEx(g_hook); g_hook = nullptr; }
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static bool RegisterClasses() {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc); wc.lpfnWndProc = WndProc; wc.hInstance = g_hInst;
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1); wc.lpszClassName = kMainClass;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    WNDCLASSEXW oc{};
+    oc.cbSize = sizeof(oc); oc.lpfnWndProc = OverlayProc; oc.hInstance = g_hInst;
+    oc.lpszClassName = kOverClass;
+    if (!RegisterClassExW(&oc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    WNDCLASSEXW hc{};
+    hc.cbSize = sizeof(hc); hc.lpfnWndProc = HistoryProc; hc.hInstance = g_hInst;
+    hc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1); hc.lpszClassName = L"LilyHistoryWindow";
+    if (!RegisterClassExW(&hc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    WNDCLASSEXW ac{};
+    ac.cbSize = sizeof(ac); ac.lpfnWndProc = AnnotProc; ac.hInstance = g_hInst;
+    ac.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1); ac.lpszClassName = L"LilyAnnotateWindow";
+    if (!RegisterClassExW(&ac) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    WNDCLASSEXW mc{};
+    mc.cbSize = sizeof(mc); mc.lpfnWndProc = MainUiProc; mc.hInstance = g_hInst;
+    mc.hbrBackground = CreateSolidBrush(RGB(27, 27, 33)); mc.lpszClassName = L"LilyMainWindow";
+    if (!RegisterClassExW(&mc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    return true;
+}
+
+// mingw's windows-subsystem CRT wants a WinMain symbol; forward to wWinMain.
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int);
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nShow) {
+    std::wstring cmd;
+    if (lpCmdLine) {
+        int n = MultiByteToWideChar(CP_ACP, 0, lpCmdLine, -1, nullptr, 0);
+        if (n > 0) { cmd.resize((size_t)n - 1); MultiByteToWideChar(CP_ACP, 0, lpCmdLine, -1, cmd.data(), n); }
+    }
+    return wWinMain(hInst, hPrev, cmd.data(), nShow);
+}
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
+    g_hInst = hInst;
+    LoadConfig();
+
+    bool checkMode = false;
+    bool mcpMode = false;
+    bool meetingTest = false;
+    int meetingSeconds = 10;
+    bool annotTest = false;
+    bool uiTest = false;
+    int testSeconds = 0;
+    if (lpCmdLine) {
+        std::wstring cmd = lpCmdLine;
+        if (cmd.find(L"--check") != std::wstring::npos) checkMode = true;
+        if (cmd.find(L"--mcp") != std::wstring::npos) mcpMode = true;
+        {
+            size_t mp = cmd.find(L"--meeting-record");
+            if (mp != std::wstring::npos) {
+                meetingTest = true;
+                int v = _wtoi(cmd.c_str() + mp + wcslen(L"--meeting-record"));
+                if (v > 0) meetingSeconds = v;
+            }
+            if (cmd.find(L"--annotate-test") != std::wstring::npos) annotTest = true;
+            if (meetingTest || annotTest) g_headless = true;
+            if (cmd.find(L"--ui-test") != std::wstring::npos) { uiTest = true; g_headless = true; }
+        }
+        size_t tp = cmd.find(L"--test");
+        if (tp != std::wstring::npos && cmd.find(L"--transcribe") == std::wstring::npos) {
+            g_testMode = true; testSeconds = 20;
+            std::wstring rest = cmd.substr(tp + 6);
+            int v = _wtoi(rest.c_str());
+            if (v > 0) testSeconds = v;
+        }
+        size_t trn = cmd.find(L"--transcribe-neural");
+        if (trn != std::wstring::npos) {
+            std::wstring rest = TrimW(cmd.substr(trn + wcslen(L"--transcribe-neural")));
+            if (!rest.empty()) {
+                g_transcribeMode = true;
+                g_cfg.neuralEngine = true;
+                if (rest.front() == L'"') {
+                    size_t close = rest.find(L'"', 1);
+                    g_transcribePath = rest.substr(1, close == std::wstring::npos ? std::wstring::npos : close - 1);
+                } else {
+                    size_t sp = rest.find_first_of(L" \t");
+                    g_transcribePath = rest.substr(0, sp);
+                }
+            }
+        }
+        size_t tr = trn == std::wstring::npos ? cmd.find(L"--transcribe") : std::wstring::npos;
+        if (tr != std::wstring::npos) {
+            std::wstring rest = TrimW(cmd.substr(tr + wcslen(L"--transcribe")));
+            if (!rest.empty()) {
+                g_transcribeMode = true;
+                if (rest.front() == L'"') {
+                    size_t close = rest.find(L'"', 1);
+                    g_transcribePath = rest.substr(1, close == std::wstring::npos ? std::wstring::npos : close - 1);
+                } else {
+                    size_t sp = rest.find_first_of(L" \t");
+                    g_transcribePath = rest.substr(0, sp);
+                }
+            }
+        }
+    }
+    if (checkMode || g_testMode || g_transcribeMode || meetingTest || annotTest || uiTest) {
+        // Keep an inherited stdout (terminal / pipe / file). Only attach to the
+        // parent console when we were launched with no valid std handle.
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!hOut || hOut == INVALID_HANDLE_VALUE) {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+            FILE* dummy = nullptr;
+            freopen_s(&dummy, "CONOUT$", "w", stdout);
+        }
+    }
+
+    if (mcpMode) {
+        RunMcpServer();
+        return 0;
+    }
+
+    if (!RegisterClasses()) return 1;
+    g_hwnd = CreateWindowExW(0, kMainClass, kAppName, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
+    if (!g_hwnd) return 1;
+    g_overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE, kOverClass, L"",
+                                WS_POPUP, 0, 0, 340, 72, nullptr, nullptr, hInst, nullptr);
+    if (g_overlay) SetLayeredWindowAttributes(g_overlay, 0, 255, LWA_ALPHA);
+
+    bool sapiFailed = false;
+    if (!(g_transcribeMode && g_cfg.neuralEngine)) sapiFailed = !InitSapi();
+    if (sapiFailed) {
+        if (checkMode || g_testMode || g_transcribeMode || meetingTest || annotTest || uiTest) { printf("SAPI init FAILED - see lily.log\n"); return 2; }
+        MessageBoxW(g_hwnd, L"Lily could not start the Windows speech recognizer.\n"
+                            L"Check that a speech language pack and a microphone are installed.\n"
+                            L"Details were written to lily.log.",
+                    kAppName, MB_OK | MB_ICONERROR);
+        ReleaseSapi(); CoUninitialize();
+        return 1;
+    }
+    wchar_t vbuf[256];
+    _snwprintf_s(vbuf, 256, _TRUNCATE, L"Lily %s starting (recognizer: %s)", kVersion,
+                 g_recognizerId.empty() ? L"(default)" : g_recognizerId.c_str());
+    Log(Narrow(vbuf).c_str());
+    {   // restore last dictation memory for Ctrl+Alt+V / tray actions
+        auto lines = SplitLines(ReadTextFileUtf8(g_cfg.historyPath));
+        for (size_t li = lines.size(); li-- > 0;) {
+            auto& line = lines[li];
+            if (TrimW(line).empty()) continue;
+            size_t close = line.rfind(L"] ");
+            g_lastDictation = TrimW(close == std::wstring::npos ? line : line.substr(close + 2));
+            break;
+        }
+    }
+
+    if (checkMode) {
+        printf("Lily %s --check\n", Narrow(kVersion).c_str());
+        printf("recognizer: %s\n", Narrow(g_recognizerId).c_str());
+        // default audio input token id via the token category object
+        ISpObjectTokenCategory* cat = nullptr;
+        HRESULT hr = CoCreateInstance(CLSID_SpObjectTokenCategory, nullptr, CLSCTX_ALL,
+                                      IID_ISpObjectTokenCategory, (void**)&cat);
+        if (SUCCEEDED(hr) && cat) {
+            hr = cat->SetId(SPCAT_AUDIOIN, FALSE);
+            LPWSTR id = nullptr;
+            if (SUCCEEDED(hr)) hr = cat->GetDefaultTokenId(&id);
+            if (SUCCEEDED(hr) && id) {
+                printf("audio input: %s\n", Narrow(id).c_str());
+                CoTaskMemFree(id);
+            } else printf("audio input: NO DEFAULT TOKEN (0x%08lX) - plug in a mic\n", (unsigned long)hr);
+            cat->Release();
+        } else printf("audio input: category create failed (0x%08lX)\n", (unsigned long)hr);
+        printf("hotkey vk=%d restore_clipboard=%d\n", g_cfg.hotkeyVk, (int)g_cfg.restoreClip);
+        {
+            std::wstring dll = g_cfg.exeDir + L"\\sherpa\\sherpa-onnx-c-api.dll";
+            std::wstring enc = g_cfg.neuralModelDir + L"\\tiny.en-encoder.int8.onnx";
+            auto exists = [](const std::wstring& p) {
+                return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+            };
+            printf("engine=%s neural_dll=%d neural_model=%d (dir: %s)\n",
+                   g_cfg.neuralEngine ? "neural" : "sapi",
+                   exists(dll) ? 1 : 0, exists(enc) ? 1 : 0,
+                   Narrow(g_cfg.neuralModelDir).c_str());
+        }
+        ReleaseSapi(); CoUninitialize();
+        return 0;
+    }
+
+    if (uiTest) {
+        ShowMainWindow();
+        MSG mm{};
+        for (int page = 0; page < 6; page++) {
+            SwitchPage(page);
+            ULONGLONG endAt = GetTickCount64() + 60;
+            while (GetTickCount64() < endAt) {
+                while (PeekMessageW(&mm, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&mm); DispatchMessageW(&mm);
+                }
+                Sleep(5);
+            }
+        }
+        printf("ui-test: main window and all 6 pages constructed ok\n");
+        fflush(stdout);
+        ReleaseSapi(); CoUninitialize();
+        return 0;
+    }
+
+    if (meetingTest) {
+        if (!StartMeeting()) { printf("meeting start FAILED - see lily.log\n"); return 2; }
+        printf("recording meeting for %ds...\n", meetingSeconds);
+        fflush(stdout);
+        MSG mm{};
+        ULONGLONG endAt = GetTickCount64() + (ULONGLONG)meetingSeconds * 1000ULL;
+        while (GetTickCount64() < endAt) {
+            while (PeekMessageW(&mm, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&mm); DispatchMessageW(&mm);
+            }
+            Sleep(20);
+        }
+        printf("stopping capture...\n");
+        fflush(stdout);
+        StopMeeting();
+        printf("capture stopped, transcription worker running...\n");
+        fflush(stdout);
+        ULONGLONG deadline = GetTickCount64() + 180000;
+        while (InterlockedCompareExchange(&g_meetingWorkerDone, 1, 1) == 0 &&
+               GetTickCount64() < deadline) {
+            while (PeekMessageW(&mm, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&mm); DispatchMessageW(&mm);
+            }
+            Sleep(50);
+        }
+        printf("meeting transcript: %s\n", Narrow(g_lastMeetingMd).c_str());
+        fflush(stdout);
+        ReleaseSapi(); CoUninitialize();
+        return g_lastMeetingMd.empty() ? 3 : 0;
+    }
+
+    if (annotTest) {
+        if (!StartAnnotate()) { printf("annotate start FAILED - see lily.log\n"); return 2; }
+        MSG mm{};
+        ULONGLONG endAt = GetTickCount64() + 800;
+        while (GetTickCount64() < endAt) {
+            while (PeekMessageW(&mm, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&mm); DispatchMessageW(&mm);
+            }
+            Sleep(20);
+        }
+        FinishAnnotate(false);
+        ULONGLONG deadline = GetTickCount64() + 120000;
+        while (InterlockedCompareExchange(&g_annotWorkerDone, 1, 1) == 0 &&
+               GetTickCount64() < deadline) {
+            while (PeekMessageW(&mm, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&mm); DispatchMessageW(&mm);
+            }
+            Sleep(50);
+        }
+        printf("annotate note: %s\n", Narrow(g_lastAnnotMd).c_str());
+        fflush(stdout);
+        ReleaseSapi(); CoUninitialize();
+        return g_lastAnnotMd.empty() ? 3 : 0;
+    }
+
+    if (g_transcribeMode) {
+        if (g_cfg.neuralEngine) {
+            if (!EnsureNeural()) { printf("neural init FAILED - see lily.log\n"); return 2; }
+            std::wstring text = NeuralTranscribeFile(g_transcribePath);
+            if (text.empty()) {
+                printf("neural transcription produced no text (unsupported format or silence)\n");
+                return 3;
+            }
+            printf("%s\n", Narrow(text).c_str());
+            fflush(stdout);
+            return 0;
+        }
+        HRESULT hr = g_rec->SetRecoState(SPRST_ACTIVE);
+        if (FAILED(hr)) { printf("SetRecoState failed 0x%08lX\n", (unsigned long)hr); return 2; }
+        g_listening = true;
+        SetTimer(g_hwnd, IDT_TEST_END, 600000, nullptr); // safety bound; END_SR_STREAM quits sooner
+        MSG m{};
+        while (GetMessageW(&m, nullptr, 0, 0)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        std::wstring text = TrimW(g_buffer);
+        if (!text.empty()) printf("%s\n", Narrow(text).c_str());
+        fflush(stdout);
+        ReleaseSapi(); CoUninitialize();
+        return 0;
+    }
+
+    if (g_testMode) {
+        printf("Lily --test: listening for %ds, speak into the mic. Final phrases print below.\n", testSeconds);
+        fflush(stdout);
+        HRESULT hr = g_rec->SetRecoState(SPRST_ACTIVE);
+        if (FAILED(hr)) { printf("SetRecoState failed 0x%08lX\n", (unsigned long)hr); return 2; }
+        g_listening = true;
+        SetTimer(g_hwnd, IDT_TEST_END, (UINT)(testSeconds * 1000), nullptr);
+        MSG m{};
+        while (GetMessageW(&m, nullptr, 0, 0)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        ReleaseSapi(); CoUninitialize();
+        return 0;
+    }
+
+    // single instance
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"LilyDictationSingleton");
+    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND ex = FindWindowW(L"LilyMainWindow", nullptr);
+        if (ex) {
+            ShowWindow(ex, SW_RESTORE);
+            SetForegroundWindow(ex);
+        } else {
+            MessageBoxW(g_hwnd, L"Lily is already running (look for its tray icon).", kAppName, MB_OK | MB_ICONINFORMATION);
+        }
+        ReleaseSapi(); CoUninitialize();
+        return 0;
+    }
+
+    g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, HookProc, hInst, 0);
+    if (!g_hook) LogHr("SetWindowsHookEx(WH_KEYBOARD_LL)", HRESULT_FROM_WIN32(GetLastError()));
+    AddTray();
+
+    HANDLE hApiThread = nullptr;
+    if (g_cfg.apiEnabled) {
+        g_apiToken = LoadOrCreateApiToken();
+        hApiThread = CreateThread(nullptr, 0, ApiThreadProc, nullptr, 0, nullptr);
+        if (!hApiThread) Log("failed to start local API thread");
+    }
+
+    MSG m{};
+    while (GetMessageW(&m, nullptr, 0, 0)) { TranslateMessage(&m); DispatchMessageW(&m); }
+
+    g_apiStop = 1;
+    if (hApiThread) {
+        WaitForSingleObject(hApiThread, 2000);
+        CloseHandle(hApiThread);
+    }
+    ReleaseSapi();
+    CoUninitialize();
+    if (hMutex) CloseHandle(hMutex);
+    return 0;
+}
