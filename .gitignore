@@ -24,6 +24,7 @@ third_party/
 ffmpeg.exe
 
 # local test artifacts
+shots/
 tts-test*.wav
 tts-test*.mp3
 *-out.txt

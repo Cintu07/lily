@@ -47,6 +47,8 @@ enum : UINT_PTR {
     IDT_RESTORE  = 1002, // clipboard restore delay
     IDT_OVERLAY  = 1003, // recording-dot blink
     IDT_TEST_END = 1004,
+    IDT_OVERLAY_HIDE = 1005,
+    IDT_DEMO1 = 1006, IDT_DEMO2 = 1007, IDT_DEMO3 = 1008, IDT_DEMO4 = 1009,
 };
 enum MenuId : UINT {
     IDM_ENABLED = 2001, IDM_RESTORE_CLIP, IDM_OPEN_HISTORY, IDM_OPEN_CONFIG, IDM_EXIT,
@@ -78,6 +80,9 @@ static bool g_blinkOn   = true;
 static std::wstring g_buffer;     // finalized phrases for current utterance
 static std::wstring g_liveText;   // current hypothesis, shown on overlay
 static std::wstring g_overlayText; // when set, replaces the Listening title (meetings)
+static int g_overlayState = 0; // 0 hidden, 1 listening, 2 done, 3 heard nothing
+static DWORD g_overlayStart = 0;
+static int g_overlayBaseX = 0, g_overlayBaseY = 0;
 static bool g_headless = false; // test modes: never show windows on the user's desktop
 static bool g_trayAdded = false;
 
@@ -561,11 +566,19 @@ static void LayoutOverlay() {
     int w = 340, h = 72;
     int x = wa.left + ((wa.right - wa.left) - w) / 2;
     int y = wa.bottom - h - 28;
+    g_overlayBaseX = x;
+    g_overlayBaseY = y;
     SetWindowPos(g_overlay, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
 }
 static void ShowOverlay(bool show) {
     if (g_headless || !g_overlay) return;
-    if (show) { LayoutOverlay(); ShowWindow(g_overlay, SW_SHOWNOACTIVATE); }
+    if (show) {
+        if (g_overlayState == 0) g_overlayState = 1;
+        g_overlayStart = GetTickCount();
+        LayoutOverlay();
+        ShowWindow(g_overlay, SW_SHOWNOACTIVATE);
+        Log("overlay shown");
+    }
     else ShowWindow(g_overlay, SW_HIDE);
 }
 static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -578,21 +591,52 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc{}; GetClientRect(hwnd, &rc);
+        int state = g_overlayState ? g_overlayState : 1;
+        COLORREF tileCol = state == 2 ? RGB(0x1E, 0x7A, 0x46)
+                           : state == 3 ? RGB(0xB0, 0x3A, 0x2E)
+                                        : RGB(0xD6, 0x2C, 0x3A);
         HBRUSH bg = CreateSolidBrush(RGB(0x1B, 0x1B, 0x22));
         HRGN fillRgn = CreateRoundRectRgn(0, 0, rc.right, rc.bottom, 26, 26);
         FillRgn(hdc, fillRgn, bg);
         DeleteObject(fillRgn);
         DeleteObject(bg);
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x3A, 0x3A, 0x44));
-        HBRUSH frame = (HBRUSH)GetStockObject(NULL_BRUSH);
-        HGDIOBJ op = SelectObject(hdc, pen); HGDIOBJ ob = SelectObject(hdc, frame);
+        HPEN pen = CreatePen(PS_SOLID, 1, state == 3 ? RGB(0x8A, 0x3A, 0x32) : RGB(0x3A, 0x3A, 0x44));
+        HGDIOBJ op = SelectObject(hdc, pen);
+        HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         RoundRect(hdc, 0, 0, rc.right, rc.bottom, 26, 26);
         SelectObject(hdc, op); SelectObject(hdc, ob); DeleteObject(pen);
-        // recording dot
-        HBRUSH dot = CreateSolidBrush(g_blinkOn ? RGB(0xFF, 0x45, 0x3D) : RGB(0x7A, 0x28, 0x24));
-        HGDIOBJ od = SelectObject(hdc, dot);
-        Ellipse(hdc, 20, 27, 38, 45);
-        SelectObject(hdc, od); DeleteObject(dot);
+        // icon tile
+        {
+            HRGN tileRgn = CreateRoundRectRgn(14, 14, 58, 58, 14, 14);
+            HBRUSH tileFill = CreateSolidBrush(tileCol);
+            FillRgn(hdc, tileRgn, tileFill);
+            DeleteObject(tileFill);
+            DeleteObject(tileRgn);
+            HPEN whitePen = CreatePen(PS_SOLID, 3, RGB(255, 255, 255));
+            HGDIOBJ oldWp = SelectObject(hdc, whitePen);
+            if (state == 2) {
+                POINT pts[] = {{26, 37}, {33, 44}, {47, 27}};
+                Polyline(hdc, pts, 3);
+            } else {
+                // microphone: capsule, cradle arc, stem
+                RoundRect(hdc, 31, 21, 41, 39, 9, 9);
+                Arc(hdc, 26, 30, 46, 48, 26, 39, 46, 39);
+                MoveToEx(hdc, 36, 44, nullptr);
+                LineTo(hdc, 36, 51);
+                MoveToEx(hdc, 30, 51, nullptr);
+                LineTo(hdc, 42, 51);
+                if (state == 3) {
+                    HPEN slashPen = CreatePen(PS_SOLID, 3, RGB(255, 255, 255));
+                    HGDIOBJ oldSlash = SelectObject(hdc, slashPen);
+                    MoveToEx(hdc, 22, 50, nullptr);
+                    LineTo(hdc, 50, 22);
+                    SelectObject(hdc, oldSlash);
+                    DeleteObject(slashPen);
+                }
+            }
+            SelectObject(hdc, oldWp);
+            DeleteObject(whitePen);
+        }
         HFONT font = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                  DEFAULT_PITCH, L"Segoe UI");
@@ -601,15 +645,36 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                   DEFAULT_PITCH, L"Segoe UI");
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, RGB(0xF2, 0xF2, 0xF5));
-        RECT tr{52, 10, rc.right - 14, 34};
-        DrawTextW(hdc, !g_overlayText.empty() ? g_overlayText.c_str()
-                                              : (g_cfg.tapMode ? L"Listening - tap hotkey to stop" : L"Listening"),
-                  -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        SelectObject(hdc, small);
+        const wchar_t* title = state == 2 ? L"Done"
+                               : state == 3 ? L"Did not hear anything"
+                               : (!g_overlayText.empty() ? g_overlayText.c_str()
+                                                         : (g_cfg.tapMode ? L"Listening - tap hotkey to stop" : L"Listening"));
+        RECT tr{70, 10, state == 1 ? rc.right - 110 : rc.right - 14, 34};
+        HGDIOBJ of1 = SelectObject(hdc, font);
+        DrawTextW(hdc, title, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, of1);
+        HGDIOBJ of2 = SelectObject(hdc, small);
         SetTextColor(hdc, RGB(0x9A, 0x9A, 0xA5));
-        RECT tr2{52, 36, rc.right - 14, 60};
-        const wchar_t* live = g_liveText.empty() ? L"(speak now)" : g_liveText.c_str();
+        RECT tr2{70, 36, rc.right - 14, 60};
+        const wchar_t* live = state == 2 ? L"pasted at the cursor"
+                              : state == 3 ? L"hold the hotkey and speak up"
+                                           : (g_liveText.empty() ? L"(speak now)" : g_liveText.c_str());
         DrawTextW(hdc, live, -1, &tr2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, of2);
+        // level bars on the right while listening
+        if (state == 1) {
+            DWORD now = GetTickCount();
+            HBRUSH barFill = CreateSolidBrush(g_blinkOn ? RGB(255, 96, 84) : RGB(214, 44, 58));
+            for (int i = 0; i < 5; i++) {
+                double ph = sin((double)(now + i * 170) * 0.012);
+                int bh = 8 + (int)((ph * 0.5 + 0.5) * 20);
+                int bx = rc.right - 104 + i * 17;
+                HRGN barRgn = CreateRoundRectRgn(bx, 52 - bh, bx + 8, 52, 4, 4);
+                FillRgn(hdc, barRgn, barFill);
+                DeleteObject(barRgn);
+            }
+            DeleteObject(barFill);
+        }
         DeleteObject(font); DeleteObject(small);
         EndPaint(hwnd, &ps);
         return 0;
@@ -1170,7 +1235,7 @@ static void StartListening() {
         if (EnsureNeural() && StartWaveCapture()) {
             g_neuralListening = true;
             g_listening = true; g_blinkOn = true;
-            SetTimer(g_hwnd, IDT_OVERLAY, 550, nullptr);
+            SetTimer(g_hwnd, IDT_OVERLAY, 50, nullptr);
             ShowOverlay(true);
             InvalidateRect(g_overlay, nullptr, FALSE);
             return;
@@ -1180,7 +1245,7 @@ static void StartListening() {
     HRESULT hr = g_rec->SetRecoState(SPRST_ACTIVE);
     if (FAILED(hr)) { LogHr("SetRecoState ACTIVE", hr); return; }
     g_listening = true; g_blinkOn = true;
-    SetTimer(g_hwnd, IDT_OVERLAY, 550, nullptr);
+    SetTimer(g_hwnd, IDT_OVERLAY, 50, nullptr);
     ShowOverlay(true);
     InvalidateRect(g_overlay, nullptr, FALSE);
 }
@@ -1194,12 +1259,19 @@ static void CancelListening() {
     }
     g_buffer.clear(); g_liveText.clear();
     if (g_rec) g_rec->SetRecoState(SPRST_INACTIVE);
+    g_overlayState = 0;
     ShowOverlay(false);
+}
+static void ShowOverlayState(int state, UINT hideMs) {
+    if (g_headless) return;
+    g_overlayState = state;
+    ShowOverlay(true);
+    SetTimer(g_hwnd, IDT_OVERLAY, 50, nullptr);
+    if (hideMs) SetTimer(g_hwnd, IDT_OVERLAY_HIDE, hideMs, nullptr);
 }
 static void FinishListening() {
     KillTimer(g_hwnd, IDT_FINISH); KillTimer(g_hwnd, IDT_OVERLAY);
     g_finishing = false; g_listening = false;
-    ShowOverlay(false);
     std::wstring text;
     if (g_neuralListening) {
         g_neuralListening = false;
@@ -1213,11 +1285,21 @@ static void FinishListening() {
     g_buffer.clear(); g_liveText.clear();
     if (g_testMode) {
         if (!text.empty()) { printf("%s\n", Narrow(text).c_str()); fflush(stdout); }
+        g_overlayState = 0;
+        ShowOverlay(false);
         return;
     }
-    if (text.empty()) { Log("dictation finished with no recognized text"); return; }
+    if (text.empty()) {
+        Log("dictation finished with no recognized text");
+        ShowOverlayState(3, 1300);
+        return;
+    }
     text = ApplyPipeline(text);
-    if (text.empty()) { Log("dictation became empty after output pipeline"); return; }
+    if (text.empty()) {
+        Log("dictation became empty after output pipeline");
+        ShowOverlayState(3, 1300);
+        return;
+    }
     g_lastDictation = text;
     if (g_cfg.appendSpace) {
         wchar_t last = text.back();
@@ -1226,6 +1308,8 @@ static void FinishListening() {
     PasteText(text);
     AppendHistory(text);
     Log("dictated"); // length in history; keep log terse
+    g_liveText.clear();
+    ShowOverlayState(2, 850);
 }
 
 // keyboard hook ---------------------------------------------------------------
@@ -2057,7 +2141,7 @@ static bool StartMeeting() {
     }
     g_overlayText = L"Meeting recording";
     g_liveText.clear();
-    SetTimer(g_hwnd, IDT_OVERLAY, 550, nullptr);
+    SetTimer(g_hwnd, IDT_OVERLAY, 50, nullptr);
     ShowOverlay(true);
     InvalidateRect(g_overlay, nullptr, FALSE);
     Log("meeting recording started");
@@ -2080,6 +2164,7 @@ static void StopMeeting() {
     LeaveCriticalSection(&g_sysCs);
     KillTimer(g_hwnd, IDT_OVERLAY);
     g_overlayText.clear();
+    g_overlayState = 0;
     ShowOverlay(false);
     if (mic.empty() && sys.empty()) { Log("meeting stopped with no audio captured"); return; }
     std::wstring id = TimestampId();
@@ -2550,12 +2635,14 @@ static void DrawNavIcon(HDC hdc, int index, int x, int y, COLORREF color) {
     switch (index) {
     case 0: // microphone
         RoundRect(hdc, x + 6, y, x + 16, y + 18, 8, 8);
-        Arc(hdc, x + 2, y + 8, x + 20, y + 26, x + 2, y + 17, x + 20, y + 17);
-        LineTo(hdc, x + 11, y + 24);
-        LineTo(hdc, x + 11, y + 28);
+        MoveToEx(hdc, x + 4, y + 20, nullptr);
+        LineTo(hdc, x + 18, y + 20);
+        MoveToEx(hdc, x + 11, y + 20, nullptr);
+        LineTo(hdc, x + 11, y + 25);
         break;
     case 1: // clock
         Ellipse(hdc, x + 1, y + 1, x + 21, y + 21);
+        MoveToEx(hdc, x + 11, y + 11, nullptr);
         LineTo(hdc, x + 11, y + 11);
         LineTo(hdc, x + 11, y + 6);
         MoveToEx(hdc, x + 11, y + 11, nullptr);
@@ -2604,6 +2691,15 @@ static void DrawNavIcon(HDC hdc, int index, int x, int y, COLORREF color) {
     DeleteObject(pen);
 }
 static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_CTLCOLORBTN || msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT ||
+        msg == WM_CTLCOLORLISTBOX) {
+        static HBRUSH darkBrush = CreateSolidBrush(RGB(32, 32, 40));
+        HDC hdc = (HDC)wp;
+        SetTextColor(hdc, RGB(235, 235, 242));
+        SetBkColor(hdc, RGB(32, 32, 40));
+        SetBkMode(hdc, OPAQUE);
+        return (LRESULT)darkBrush;
+    }
     switch (msg) {
     case WM_CREATE: {
         g_uiFont = CreateFontW(-19, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -2679,12 +2775,15 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             FillRgn(hdc, tile, tileFill);
             DeleteObject(tileFill);
             DeleteObject(tile);
-            UiDrawText(hdc, L"l", 28, 28, 32, 34, g_uiFontTitle, RGB(255, 255, 255),
-                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            HBRUSH dotFill = CreateSolidBrush(RGB(255, 255, 255));
+            HGDIOBJ oldDot = SelectObject(hdc, dotFill);
+            Ellipse(hdc, 37, 40, 49, 52);
+            SelectObject(hdc, oldDot);
+            DeleteObject(dotFill);
         }
-        UiDrawText(hdc, L"lily", 60, 28, 150, 40, g_uiFontTitle, RGB(240, 240, 245), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        UiDrawText(hdc, L"lily", 68, 28, 150, 40, g_uiFontTitle, RGB(240, 240, 245), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         UiDrawText(hdc, Narrow(kVersion).empty() ? L"" : (std::wstring(L"v") + kVersion + L" - local dictation"),
-                   60, 68, 160, 22, g_uiFontSmall, RGB(140, 140, 152), DT_LEFT | DT_SINGLELINE);
+                   68, 68, 160, 22, g_uiFontSmall, RGB(140, 140, 152), DT_LEFT | DT_SINGLELINE);
         const wchar_t* nav[] = {L"Dictate", L"History", L"Output", L"Engines", L"Meetings", L"Settings"};
         for (int i = 0; i < 6; i++) {
             int y = 132 + i * 48;
@@ -2925,7 +3024,7 @@ static void ShowMainWindow() {
         SwitchPage(g_uiPage);
         return;
     }
-    g_mainWnd = CreateWindowExW(0, L"LilyMainWindow", L"lily - settings",
+    g_mainWnd = CreateWindowExW(0, L"LilySettingsWindow", L"lily - settings",
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                                 CW_USEDEFAULT, CW_USEDEFAULT, 1020, 680,
                                 nullptr, nullptr, g_hInst, nullptr);
@@ -3057,9 +3156,62 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         switch ((UINT_PTR)wp) {
         case IDT_FINISH: FinishListening(); return 0;
-        case IDT_OVERLAY:
-            g_blinkOn = !g_blinkOn;
-            if (g_overlay) InvalidateRect(g_overlay, nullptr, FALSE);
+        case IDT_OVERLAY: {
+            if (!g_overlay || g_overlayState == 0) return 0;
+            DWORD now = GetTickCount();
+            DWORD el = now - g_overlayStart;
+            if (g_overlayState == 1 && el < 200) {
+                int y = g_overlayBaseY + (int)((200 - el) * 22 / 200);
+                SetWindowPos(g_overlay, HWND_TOPMOST, g_overlayBaseX, y, 340, 72, SWP_NOACTIVATE | SWP_NOSIZE);
+                SetLayeredWindowAttributes(g_overlay, 0, (BYTE)(120 + 135 * (int)el / 200), LWA_ALPHA);
+            } else if (g_overlayState == 1) {
+                SetLayeredWindowAttributes(g_overlay, 0, 255, LWA_ALPHA);
+            }
+            if (g_overlayState == 3) {
+                if (el < 700) {
+                    int off = (int)(sin((double)el * 0.11) * 7.0 * (1.0 - (double)el / 700.0));
+                    SetWindowPos(g_overlay, HWND_TOPMOST, g_overlayBaseX + off, g_overlayBaseY, 340, 72,
+                                 SWP_NOACTIVATE | SWP_NOSIZE);
+                } else {
+                    SetWindowPos(g_overlay, HWND_TOPMOST, g_overlayBaseX, g_overlayBaseY, 340, 72,
+                                 SWP_NOACTIVATE | SWP_NOSIZE);
+                }
+            }
+            g_blinkOn = ((now / 550) % 2) == 0;
+            InvalidateRect(g_overlay, nullptr, FALSE);
+            return 0;
+        }
+        case IDT_OVERLAY_HIDE:
+            KillTimer(hwnd, IDT_OVERLAY_HIDE);
+            KillTimer(hwnd, IDT_OVERLAY);
+            g_overlayState = 0;
+            ShowOverlay(false);
+            return 0;
+        case IDT_DEMO1:
+            KillTimer(hwnd, IDT_DEMO1);
+            if (g_mainWnd)
+                SetWindowPos(g_mainWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            PostMessageW(hwnd, WM_START_LISTEN, 0, 0);
+            SetTimer(hwnd, IDT_DEMO2, 6000, nullptr);
+            return 0;
+        case IDT_DEMO2:
+            KillTimer(hwnd, IDT_DEMO2);
+            PostMessageW(hwnd, WM_FINISH_LISTEN, 0, 0);
+            SetTimer(hwnd, IDT_DEMO3, 2600, nullptr);
+            return 0;
+        case IDT_DEMO3:
+            KillTimer(hwnd, IDT_DEMO3);
+            SwitchPage(1);
+            SetTimer(hwnd, IDT_DEMO4, 1500, nullptr);
+            return 0;
+        case IDT_DEMO4:
+            if (g_uiPage >= 5) {
+                KillTimer(hwnd, IDT_DEMO4);
+                if (g_mainWnd)
+                    SetWindowPos(g_mainWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                return 0;
+            }
+            SwitchPage(g_uiPage + 1);
             return 0;
         case IDT_RESTORE:
             KillTimer(hwnd, IDT_RESTORE);
@@ -3146,7 +3298,7 @@ static bool RegisterClasses() {
     if (!RegisterClassExW(&ac) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     WNDCLASSEXW mc{};
     mc.cbSize = sizeof(mc); mc.lpfnWndProc = MainUiProc; mc.hInstance = g_hInst;
-    mc.hbrBackground = CreateSolidBrush(RGB(27, 27, 33)); mc.lpszClassName = L"LilyMainWindow";
+    mc.hbrBackground = CreateSolidBrush(RGB(27, 27, 33)); mc.lpszClassName = L"LilySettingsWindow";
     if (!RegisterClassExW(&mc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     return true;
 }
@@ -3171,6 +3323,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     int meetingSeconds = 10;
     bool annotTest = false;
     bool uiTest = false;
+    bool demoUi = false;
+    bool demoDone = false;
     int testSeconds = 0;
     if (lpCmdLine) {
         std::wstring cmd = lpCmdLine;
@@ -3186,6 +3340,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
             if (cmd.find(L"--annotate-test") != std::wstring::npos) annotTest = true;
             if (meetingTest || annotTest) g_headless = true;
             if (cmd.find(L"--ui-test") != std::wstring::npos) { uiTest = true; g_headless = true; }
+            if (cmd.find(L"--demo-ui") != std::wstring::npos) demoUi = true;
+            if (cmd.find(L"--demo-done") != std::wstring::npos) demoDone = true;
         }
         size_t tp = cmd.find(L"--test");
         if (tp != std::wstring::npos && cmd.find(L"--transcribe") == std::wstring::npos) {
@@ -3301,6 +3457,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
                    g_cfg.neuralEngine ? "neural" : "sapi",
                    exists(dll) ? 1 : 0, exists(enc) ? 1 : 0,
                    Narrow(g_cfg.neuralModelDir).c_str());
+        }
+        ReleaseSapi(); CoUninitialize();
+        return 0;
+    }
+
+    if (demoDone) {
+        ShowOverlayState(2, 0);
+        MSG mm{};
+        ULONGLONG endAt = GetTickCount64() + 2500;
+        while (GetTickCount64() < endAt) {
+            while (PeekMessageW(&mm, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&mm); DispatchMessageW(&mm);
+            }
+            Sleep(10);
         }
         ReleaseSapi(); CoUninitialize();
         return 0;
@@ -3422,7 +3592,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     // single instance
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"LilyDictationSingleton");
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND ex = FindWindowW(L"LilyMainWindow", nullptr);
+        HWND ex = FindWindowW(L"LilySettingsWindow", nullptr);
         if (ex) {
             ShowWindow(ex, SW_RESTORE);
             SetForegroundWindow(ex);
@@ -3442,6 +3612,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         g_apiToken = LoadOrCreateApiToken();
         hApiThread = CreateThread(nullptr, 0, ApiThreadProc, nullptr, 0, nullptr);
         if (!hApiThread) Log("failed to start local API thread");
+    }
+
+    if (demoUi) {
+        ShowMainWindow();
+        SetTimer(g_hwnd, IDT_DEMO1, 700, nullptr);
     }
 
     MSG m{};
