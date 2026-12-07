@@ -4138,6 +4138,20 @@ static int RenderUiPages(const std::wstring& dir) {
         shot(L"dropdown");
         ClosePopup();
     }
+    {   // keyboard focus on one row, the pointer over another
+        SwitchPage(PG_GENERAL);
+        PumpFor(300);
+        int kf = -1, kh = -1;
+        for (size_t i = 0; i < g_rows.size(); i++) {
+            if (g_rows[i].title == L"Shortcut mode") kf = 1000 + (int)(i % 400) * 8;
+            if (g_rows[i].title == L"Speech model") kh = 1000 + (int)(i % 400) * 8;
+        }
+        if (const Hit* h = HitByKey(kh)) g_mouse = {(h->r.left + h->r.right) / 2, (h->r.top + h->r.bottom) / 2};
+        g_pinMouse = true;
+        g_focusKey = kf;
+        shot(L"focus-hover");
+        g_pinMouse = false; g_focusKey = -1; g_mouse = {-1, -1};
+    }
     SwitchPage(PG_OUTPUT); shot(L"output");
     g_scroll[PG_OUTPUT] = U(520); shot(L"output-try");
     SwitchPage(PG_HISTORY); g_histSel = 3; shot(L"history");

@@ -7,10 +7,10 @@ static const wchar_t* kSubs[PG_COUNT] = {
     L"Hold the shortcut anywhere and talk. The text lands at your cursor.",
     L"Clean the text up before it is pasted.",
     L"Everything you dictated on this computer.",
-    L"Your mic and the system sound, transcribed on this computer.",
+    L"Recorded and transcribed on this computer.",
     L"Draw on the screen and talk. lily keeps both.",
     L"Choose how speech becomes text.",
-    L"Unfinished features. They can change or break.",
+    L"Unfinished. These can change or break.",
     L"",
 };
 static HBRUSH g_fieldBrush = nullptr;
@@ -554,8 +554,10 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (still > 40 && !g_pop.open && !g_toast.live && !g_capTarget && !g_offscreenUi && tick % 2) return 0;
                 StepPetals(cr.right, cr.bottom, dt);
                 ScreenToClient(hwnd, &pt);
-                g_mouse = pt;
-                if (pt.x < 0 || pt.y < 0 || pt.x >= cr.right || pt.y >= cr.bottom) g_mouse = {-1, -1};
+                if (!g_pinMouse) {
+                    g_mouse = pt;
+                    if (pt.x < 0 || pt.y < 0 || pt.x >= cr.right || pt.y >= cr.bottom) g_mouse = {-1, -1};
+                }
                 UpdateHover();
                 if (tick % 25 == 0 && g_uiPage == PG_HISTORY) PollHistFile();
                 if (tick % 50 == 0 && g_uiPage == PG_MEETINGS) RefreshMeetings();

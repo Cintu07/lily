@@ -14,6 +14,7 @@ static std::wstring g_tryText = L"um so i think we should uh meet at three no wa
 static std::wstring g_tryResult;
 static bool g_tryDirty = true;
 static POINT g_mouse = {-1, -1};
+static bool g_pinMouse = false; // the render mode pins the pointer to show a hover state
 static void PlaceEdit(UINT id, int x, int y, int w, int h);
 static void SwitchPage(int page);
 static HWND g_ed[IDC_ED_COUNT - IDC_ED_HIST];
