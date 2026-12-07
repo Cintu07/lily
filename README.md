@@ -1,8 +1,8 @@
-# Lily
+# lily
 
-Lily is a small dictation app for Windows. It sits in the tray, you hold a key and talk, and the words land where your cursor is.
+lily is a small dictation app for Windows. It sits in the tray, you hold a key and talk, and the words land where your cursor is.
 
-I measured about 5 MB of private memory at idle on my machine, and the exe is under half a megabyte. That number is the reason the app exists. Most dictation tools load a speech model into RAM and stay there. Lily uses the recognizer Windows already ships, so there is nothing to download and nothing to load at startup.
+I measured about 5 MB of private memory at idle on my machine, and the exe is under half a megabyte. That number is the reason the app exists. Most dictation tools load a speech model into RAM and stay there. lily uses the recognizer Windows already ships, so there is nothing to download and nothing to load at startup.
 
 ## Quick start
 
@@ -43,7 +43,7 @@ Listens through the mic for 20 seconds and prints each finished phrase. Use this
 lily.exe --transcribe file.wav
 lily.exe --transcribe-neural file.wav
 ```
-Prints a transcript of a media file to stdout. The first command uses SAPI, the second uses Whisper. Any format ffmpeg can decode works, so mp3 and mp4 audio are fine. Lily looks for `ffmpeg.exe` next to itself first, then on your PATH. The `-WithFfmpeg` switch on the fetch script downloads a static build if you do not have one.
+Prints a transcript of a media file to stdout. The first command uses SAPI, the second uses Whisper. Any format ffmpeg can decode works, so mp3 and mp4 audio are fine. lily looks for `ffmpeg.exe` next to itself first, then on your PATH. The `-WithFfmpeg` switch on the fetch script downloads a static build if you do not have one.
 
 ```
 lily.exe --meeting-record 60
@@ -101,11 +101,11 @@ Point a client at it like this.
 }
 ```
 
-Meetings are plain text or Markdown files in `meetings\`, a folder Lily creates beside itself. The file name without its extension becomes the meeting id, and the first line becomes the title. Start a recording from the tray (`Ctrl+Alt+M` works too) and Lily captures your mic through waveIn and system audio through WASAPI loopback at the same time. When you stop, both tracks are transcribed, the audio is deleted, and the Markdown file is what stays. Two headings carry the two voices, so a search can tell your words from theirs.
+Meetings are plain text or Markdown files in `meetings\`, a folder lily creates beside itself. The file name without its extension becomes the meeting id, and the first line becomes the title. Start a recording from the tray (`Ctrl+Alt+M` works too) and lily captures your mic through waveIn and system audio through WASAPI loopback at the same time. When you stop, both tracks are transcribed, the audio is deleted, and the Markdown file is what stays. Two headings carry the two voices, so a search can tell your words from theirs.
 
 ## Local API
 
-Lily runs a small HTTP API on 127.0.0.1, port 17890 by default. It is off the network by construction, since it only binds the loopback interface, but it still asks for a token. The token is generated into `lily-token.txt` on first run. Send it as the `X-Lily-Token` header.
+lily runs a small HTTP API on 127.0.0.1, port 17890 by default. It is off the network by construction, since it only binds the loopback interface, but it still asks for a token. The token is generated into `lily-token.txt` on first run. Send it as the `X-lily-Token` header.
 
 Routes are `GET /status`, `GET /last`, `GET /history?q=search`, and `POST /paste-last`. The history route takes the same search words as the MCP search. I use it from small scripts on the same machine. Nothing on this list sends audio or text anywhere.
 
@@ -118,7 +118,7 @@ powershell -ExecutionPolicy Bypass -File .\fetch-neural.ps1
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-The first command downloads the sherpa-onnx runtime into `sherpa\` and the Whisper tiny.en int8 model into `models\`. Skip it and Lily still builds and runs on SAPI. You only lose the neural engine. The build script checks for `sherpa\c-api.h` and stops with a message if the header is missing, because the neural code will not compile without it.
+The first command downloads the sherpa-onnx runtime into `sherpa\` and the Whisper tiny.en int8 model into `models\`. Skip it and lily still builds and runs on SAPI. You only lose the neural engine. The build script checks for `sherpa\c-api.h` and stops with a message if the header is missing, because the neural code will not compile without it.
 
 `build.ps1` writes `lily.exe` in this folder. `python make_icon.py` regenerates `lily.ico` if you change the tray icon.
 

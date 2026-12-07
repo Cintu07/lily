@@ -1,4 +1,4 @@
-// Lily - lean local push-to-talk dictation for Windows.
+// lily - lean local push-to-talk dictation for Windows.
 // Original clean-room implementation: Win32 global hotkey + SAPI dictation
 // grammar + clipboard paste. No bundled speech model, no runtime, no network.
 #define INITGUID
@@ -23,7 +23,7 @@
 #include <fcntl.h>
 #include <io.h>
 
-static const wchar_t* kAppName   = L"Lily";
+static const wchar_t* kAppName   = L"lily";
 static const wchar_t* kVersion   = L"0.3.0";
 static const wchar_t* kMainClass = L"LilyMainWindow";
 static const wchar_t* kOverClass = L"LilyOverlayWindow";
@@ -1210,7 +1210,7 @@ static void ShowHistoryViewer() {
         RefreshHistoryView();
         return;
     }
-    g_histWnd = CreateWindowExW(0, L"LilyHistoryWindow", L"Lily - dictation history (type to search)",
+    g_histWnd = CreateWindowExW(0, L"LilyHistoryWindow", L"lily - dictation history (type to search)",
                                 WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 760, 560,
                                 nullptr, nullptr, g_hInst, nullptr);
     if (!g_histWnd) return;
@@ -1771,7 +1771,7 @@ static void ShowBalloon(const std::wstring& text) {
     if (g_headless || !g_trayAdded) return;
     NOTIFYICONDATAW nid = g_nid;
     nid.uFlags = NIF_INFO;
-    wcscpy_s(nid.szInfoTitle, L"Lily");
+    wcscpy_s(nid.szInfoTitle, L"lily");
     wcsncpy_s(nid.szInfo, text.c_str(), 255);
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
@@ -2423,7 +2423,7 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Ellipse(hdc, 28, 36, 46, 54);
         SelectObject(hdc, oldDot);
         DeleteObject(dot);
-        UiDrawText(hdc, L"Lily", 60, 28, 150, 40, g_uiFontTitle, RGB(240, 240, 245), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        UiDrawText(hdc, L"lily", 60, 28, 150, 40, g_uiFontTitle, RGB(240, 240, 245), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         UiDrawText(hdc, Narrow(kVersion).empty() ? L"" : (std::wstring(L"v") + kVersion + L" - local dictation"),
                    60, 68, 160, 22, g_uiFontSmall, RGB(140, 140, 152), DT_LEFT | DT_SINGLELINE);
         const wchar_t* nav[] = {L"Dictate", L"History", L"Output", L"Engines", L"Meetings", L"Settings"};
@@ -2591,7 +2591,7 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             GatherControlsToCfg();
             SaveConfigToFile();
             Log("settings saved from main window");
-            ShowBalloon(L"Settings saved to lily.ini");
+            ShowBalloon(L"settings saved to lily.ini");
             InvalidateRect(hwnd, nullptr, FALSE);
             break;
         }
@@ -2645,7 +2645,7 @@ static void ShowMainWindow() {
         SwitchPage(g_uiPage);
         return;
     }
-    g_mainWnd = CreateWindowExW(0, L"LilyMainWindow", L"Lily - settings",
+    g_mainWnd = CreateWindowExW(0, L"LilyMainWindow", L"lily - settings",
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                                 CW_USEDEFAULT, CW_USEDEFAULT, 1020, 680,
                                 nullptr, nullptr, g_hInst, nullptr);
@@ -2671,9 +2671,9 @@ static void AddTray() {
     if (!g_nid.hIcon)
         g_nid.hIcon = LoadIconW(nullptr, (LPCWSTR)(uintptr_t)32512); // IDI_APPLICATION
     if (g_cfg.hotkeyVk >= VK_F1 && g_cfg.hotkeyVk <= VK_F12)
-        _snwprintf_s(g_nid.szTip, 128, _TRUNCATE, L"Lily - hold F%d to talk", g_cfg.hotkeyVk - VK_F1 + 1);
+        _snwprintf_s(g_nid.szTip, 128, _TRUNCATE, L"lily - hold F%d to talk", g_cfg.hotkeyVk - VK_F1 + 1);
     else
-        wcscpy_s(g_nid.szTip, L"Lily - hold your hotkey to talk");
+        wcscpy_s(g_nid.szTip, L"lily - hold your hotkey to talk");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
     g_trayAdded = true;
     g_nid.uVersion = NOTIFYICON_VERSION_4;
@@ -2681,7 +2681,7 @@ static void AddTray() {
 }
 static void ShowTrayMenu() {
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, IDM_OPEN_MAIN, L"Open Lily");
+    AppendMenuW(m, MF_STRING, IDM_OPEN_MAIN, L"open lily");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g_enabled ? MF_CHECKED : 0), IDM_ENABLED, L"Dictation enabled (hold F9)");
     AppendMenuW(m, MF_STRING | (g_cfg.restoreClip ? MF_CHECKED : 0), IDM_RESTORE_CLIP, L"Restore clipboard after paste");
@@ -2697,7 +2697,7 @@ static void ShowTrayMenu() {
     AppendMenuW(m, MF_STRING, IDM_OPEN_HISTORY, L"Open history.txt");
     AppendMenuW(m, MF_STRING, IDM_OPEN_CONFIG, L"Open lily.ini");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit Lily");
+    AppendMenuW(m, MF_STRING, IDM_EXIT, L"exit lily");
     POINT pt{}; GetCursorPos(&pt);
     SetForegroundWindow(g_hwnd);
     TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, g_hwnd, nullptr);
@@ -2971,7 +2971,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     if (!(g_transcribeMode && g_cfg.neuralEngine)) sapiFailed = !InitSapi();
     if (sapiFailed) {
         if (checkMode || g_testMode || g_transcribeMode || meetingTest || annotTest || uiTest) { printf("SAPI init FAILED - see lily.log\n"); return 2; }
-        MessageBoxW(g_hwnd, L"Lily could not start the Windows speech recognizer.\n"
+        MessageBoxW(g_hwnd, L"lily could not start the Windows speech recognizer.\n"
                             L"Check that a speech language pack and a microphone are installed.\n"
                             L"Details were written to lily.log.",
                     kAppName, MB_OK | MB_ICONERROR);
@@ -2979,7 +2979,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         return 1;
     }
     wchar_t vbuf[256];
-    _snwprintf_s(vbuf, 256, _TRUNCATE, L"Lily %s starting (recognizer: %s)", kVersion,
+    _snwprintf_s(vbuf, 256, _TRUNCATE, L"lily %s starting (recognizer: %s)", kVersion,
                  g_recognizerId.empty() ? L"(default)" : g_recognizerId.c_str());
     Log(Narrow(vbuf).c_str());
     {   // restore last dictation memory for Ctrl+Alt+V / tray actions
@@ -2994,7 +2994,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     }
 
     if (checkMode) {
-        printf("Lily %s --check\n", Narrow(kVersion).c_str());
+        printf("lily %s --check\n", Narrow(kVersion).c_str());
         printf("recognizer: %s\n", Narrow(g_recognizerId).c_str());
         // default audio input token id via the token category object
         ISpObjectTokenCategory* cat = nullptr;
@@ -3127,7 +3127,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     }
 
     if (g_testMode) {
-        printf("Lily --test: listening for %ds, speak into the mic. Final phrases print below.\n", testSeconds);
+        printf("lily --test: listening for %ds, speak into the mic. Final phrases print below.\n", testSeconds);
         fflush(stdout);
         HRESULT hr = g_rec->SetRecoState(SPRST_ACTIVE);
         if (FAILED(hr)) { printf("SetRecoState failed 0x%08lX\n", (unsigned long)hr); return 2; }
@@ -3147,7 +3147,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
             ShowWindow(ex, SW_RESTORE);
             SetForegroundWindow(ex);
         } else {
-            MessageBoxW(g_hwnd, L"Lily is already running (look for its tray icon).", kAppName, MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(g_hwnd, L"lily is already running (look for its tray icon).", kAppName, MB_OK | MB_ICONINFORMATION);
         }
         ReleaseSapi(); CoUninitialize();
         return 0;
