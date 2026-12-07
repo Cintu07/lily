@@ -20,21 +20,36 @@ static void SwitchPage(int page);
 static HWND g_ed[IDC_ED_COUNT - IDC_ED_HIST];
 static HWND EditOf(UINT id) { return g_ed[id - IDC_ED_HIST]; }
 
+// what a screen reader is told about something on the screen
+struct A11yNode { int key = 0; std::wstring name, help; int role = 0; int state = -1; RECT r{}; bool text = false; };
+static A11yNode g_pageTitleA11y;
+static void PublishA11y();
+static void A11yFocusChanged();
+static void A11yStructureChanged();
 enum HitKind { HK_NAV, HK_ROW, HK_BTN, HK_TAB, HK_CHIP, HK_ITEM, HK_ADV, HK_EDIT, HK_LINK, HK_POP, HK_SCRIM, HK_THUMB };
-struct Hit { RECT r; int key; HitKind kind; std::function<void()> act; bool hand; };
+// hidden hits are rows scrolled out of view. the mouse ignores them, but tab and screen readers still reach them
+struct Hit { RECT r; int key; HitKind kind; std::function<void()> act; bool hand; std::wstring name, help; int role = 0; int state = -1; bool hidden = false; };
 static std::vector<Hit> g_hits;
 static void AddHit(const RECT& r, int key, HitKind kind, std::function<void()> act, bool hand = true) {
     RECT c = r;
+    bool outside = false;
     if (kind != HK_NAV && kind != HK_TAB && kind != HK_LINK && kind != HK_POP && kind != HK_SCRIM) {
-        c.top = std::max(c.top, (LONG)g_viewTop);
-        c.bottom = std::min(c.bottom, (LONG)g_viewBot);
-        if (c.bottom <= c.top) return;
+        outside = c.bottom <= g_viewTop || c.top >= g_viewBot;
+        if (!outside) {
+            c.top = std::max(c.top, (LONG)g_viewTop);
+            c.bottom = std::min(c.bottom, (LONG)g_viewBot);
+        }
     }
-    g_hits.push_back({c, key, kind, std::move(act), hand});
+    g_hits.push_back({c, key, kind, std::move(act), hand, std::wstring(), std::wstring(), 0, -1, outside});
+}
+// names the hit area that was just added with this key. role is a UIA control type, state is 1 or 0 for on and off, -1 for none
+static void A11y(int key, const std::wstring& name, int role, int state = -1, const std::wstring& help = L"") {
+    for (size_t i = g_hits.size(); i-- > 0;)
+        if (g_hits[i].key == key) { g_hits[i].name = name; g_hits[i].role = role; g_hits[i].state = state; g_hits[i].help = help; return; }
 }
 static const Hit* HitAt(int x, int y) {
     for (size_t i = g_hits.size(); i-- > 0;)
-        if (x >= g_hits[i].r.left && x < g_hits[i].r.right && y >= g_hits[i].r.top && y < g_hits[i].r.bottom) return &g_hits[i];
+        if (!g_hits[i].hidden && x >= g_hits[i].r.left && x < g_hits[i].r.right && y >= g_hits[i].r.top && y < g_hits[i].r.bottom) return &g_hits[i];
     return nullptr;
 }
 static const Hit* HitByKey(int key) {
@@ -81,8 +96,9 @@ static void OpenPopup(const RECT& anchor, std::vector<std::wstring> items, int s
     if (sel >= vis) g_pop.scroll = std::min(sel - vis / 2, (int)g_pop.items.size() - vis);
     if (g_pop.scroll < 0) g_pop.scroll = 0;
     if (g_mainWnd) SetFocus(g_mainWnd);
+    A11yStructureChanged();
 }
-static void ClosePopup() { g_pop.open = false; }
+static void ClosePopup() { g_pop.open = false; A11yStructureChanged(); }
 
 // ---- widgets -------------------------------------------------------------------------------------------------
 static void FocusRing(const RECT& r, int radius) {
@@ -134,6 +150,7 @@ static void DrawButton(const RECT& r, const std::wstring& label, int variant, in
     Tx(label, tx + iw, r.top, tw + U(4), r.bottom - r.top, g_fRow, RGB(ink.r, ink.g, ink.b), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     if (g_focusKey == key) FocusRing(r, U(10));
     AddHit(r, key, sticky ? HK_LINK : HK_BTN, std::move(act));
+    A11y(key, label, UIA_ButtonControlTypeId);
 }
 static int KeycapW(const std::wstring& s) { return TextW(g_dc, s, g_fCapB) + U(20); }
 static void DrawKeycap(int x1, int cy, const std::wstring& s, bool active) {
@@ -171,6 +188,7 @@ static int DrawSegments(int x1, int y, const std::vector<std::wstring>& labels, 
         if (g_focusKey == keyBase + (int)i) FocusRing(r, U(9));
         int idx = (int)i;
         AddHit(RC(r.left, y, r.right, y + h), keyBase + idx, HK_TAB, [pick, idx]() { pick(idx); });
+        A11y(keyBase + idx, labels[i], UIA_TabItemControlTypeId, on ? 1 : 0);
         x += ws[i];
     }
     return x0;
@@ -336,6 +354,7 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
             if (g_focusKey == 5000 + keyIdx) FocusRing(hr, U(10));
             bool* col = r.collapsed;
             AddHit(hr, 5000 + keyIdx, HK_ADV, [col]() { *col = !*col; });
+            A11y(5000 + keyIdx, std::wstring(r.title) + (open ? L", expanded" : L", collapsed"), UIA_ButtonControlTypeId);
             y += U(34) + U(8);
             firstBlock = false;
             keyIdx++;
@@ -386,7 +405,7 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
             int rh = heights[k - i];
             RECT rr = RC(x0, ry, x1, ry + rh);
             int key = 1000 + (int)(k % 400) * 8;
-            if (ry + rh > g_viewTop && ry < g_viewBot) {
+            {
                 int midY = ry + rh / 2;
                 int textLeft = x0 + U(56);
                 bool interactive = q.kind == RK_TOGGLE || q.kind == RK_CHOICE || q.kind == RK_KEYCAP;
@@ -479,15 +498,25 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
                             auto gB = q.getB;
                             auto sB = q.setB;
                             AddHit(rr, key, HK_ROW, [gB, sB]() { sB(!gB()); });
+                            A11y(key, q.title, UIA_CheckBoxControlTypeId, q.getB() ? 1 : 0, q.sub);
                         } else if (q.kind == RK_CHOICE) {
                             RECT anchor = RC(x1 - U(20) - U(260), ry, x1 - U(14), ry + rh);
                             auto gI = q.getI;
                             auto sI = q.setI;
                             auto opts = q.opts;
                             AddHit(rr, key, HK_ROW, [gI, sI, opts, anchor]() { OpenPopup(anchor, opts, gI ? gI() : 0, sI); });
+                            {
+                                int cur = q.getI ? q.getI() : 0;
+                                A11y(key, q.title + L", " + (cur >= 0 && cur < (int)q.opts.size() ? q.opts[cur] : std::wstring()), UIA_ButtonControlTypeId, -1, q.sub);
+                            }
                         } else if (q.kind == RK_KEYCAP) {
                             int cap = q.capId;
                             AddHit(rr, key, HK_ROW, [cap]() { if (g_capTarget == cap) EndCapture(); else BeginCapture(cap); });
+                            {
+                                std::wstring keys;
+                                for (auto& c : q.caps) keys += (keys.empty() ? L"" : L" ") + c;
+                                A11y(key, q.title + L", " + (g_capTarget == q.capId ? std::wstring(L"press a key") : keys), UIA_ButtonControlTypeId, -1, q.sub);
+                            }
                         }
                     }
                 }
@@ -531,6 +560,7 @@ static void DrawPopup() {
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, false);
         auto pick = g_pop.pick;
         AddHit(ir, key, HK_POP, [pick, idx]() { ClosePopup(); if (pick) pick(idx); });
+        A11y(key, g_pop.items[idx], UIA_ListItemControlTypeId, sel ? 1 : 0);
     }
     if ((int)g_pop.items.size() > vis) {
         float frac = (float)vis / g_pop.items.size();
@@ -558,5 +588,6 @@ static void DrawToast() {
            DT_CENTER | DT_VCENTER | DT_SINGLELINE, false);
         auto act = g_toast.action;
         AddHit(ar, 9500, HK_LINK, [act]() { g_toast.live = false; g_toast.expire = nullptr; if (act) act(); });
+        A11y(9500, g_toast.label + L", " + g_toast.msg, UIA_ButtonControlTypeId);
     }
 }

@@ -20,17 +20,28 @@ static RECT g_listRect{}, g_detailRect{};
 static bool g_edShown[IDC_ED_COUNT - IDC_ED_HIST];
 static RECT g_edRect[IDC_ED_COUNT - IDC_ED_HIST];
 
+static int g_pendingEditKey = -1; // an edit box that was tabbed to while scrolled out of view, focused once it is on screen
 static void PlaceEdit(UINT id, int x, int y, int w, int h) {
     int i = (int)(id - IDC_ED_HIST);
     HWND e = g_ed[i];
-    if (!e || g_pop.open || y < g_viewTop || y + h > g_viewBot) return;
+    if (!e) return;
+    if (g_pop.open || y < g_viewTop || y + h > g_viewBot) {
+        // out of view, but still part of the tab order and of what a screen reader sees
+        AddHit(RC(x - U(10), y - U(8), x + w + U(10), y + h + U(8)), 8000 + i, HK_EDIT, [e]() { SetFocus(e); }, false);
+        static const wchar_t* names2[] = {L"Search history", L"Search labs", L"Script step command", L"API port", L"Try it, type what you might say", L"Summary command"};
+        A11y(8000 + i, names2[i], UIA_EditControlTypeId);
+        return;
+    }
     g_edShown[i] = true;
+    if (g_pendingEditKey == 8000 + i) { g_pendingEditKey = -1; SetFocus(e); }
     RECT r{x, y, x + w, y + h};
     if (!IsWindowVisible(e) || memcmp(&r, &g_edRect[i], sizeof r) != 0) {
         SetWindowPos(e, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         g_edRect[i] = r;
     }
     AddHit(RC(x - U(10), y - U(8), x + w + U(10), y + h + U(8)), 8000 + i, HK_EDIT, [e]() { SetFocus(e); }, false);
+    static const wchar_t* names[] = {L"Search history", L"Search labs", L"Script step command", L"API port", L"Try it, type what you might say", L"Summary command"};
+    A11y(8000 + i, names[i], UIA_EditControlTypeId);
 }
 static void HideUnusedEdits() {
     for (int i = 0; i < IDC_ED_COUNT - (int)IDC_ED_HIST; i++) {
@@ -92,6 +103,7 @@ static void SwitchPage(int page) {
     if (g_uiPage == PG_WELCOME && page != PG_WELCOME && !g_cfg.onboarded) { g_cfg.onboarded = true; SaveConfigToFile(); }
     g_uiPage = page;
     g_focusKey = -1;
+    A11yStructureChanged();
     g_scroll[page] = 0;
     g_detailScroll = 0;
     ClosePopup();
@@ -130,6 +142,7 @@ static void DrawSidebar() {
         if (g_focusKey == key) FocusRing(r, U(12));
         int pg = i;
         AddHit(r, key, HK_NAV, [pg]() { SwitchPage(pg); });
+        A11y(key, kNavLabel[i], UIA_TabItemControlTypeId, act ? 1 : 0);
     }
     // footer
     int fy = UH - U(116);
@@ -141,6 +154,7 @@ static void DrawSidebar() {
     Tx(L"What’s new", wn.left + U(50), wn.top, U(130), wn.bottom - wn.top, g_fRow, hotWn ? g_P.textHi : g_P.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
     if (g_focusKey == 200) FocusRing(wn, U(12));
     AddHit(wn, 200, HK_NAV, []() { OpenUrl(kReleasesUrl); });
+    A11y(200, L"What\u2019s new", UIA_HyperlinkControlTypeId);
     std::wstring ver = L"Version " + std::wstring(kVersion);
     Tx(ver, U(26), fy + U(54), U(120), U(20), g_fCap, g_P.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
     RECT qr = RC(SB - U(14) - U(78), fy + U(50), SB - U(14), fy + U(76));
@@ -148,11 +162,13 @@ static void DrawSidebar() {
     Tx(L"Quit lily", qr.left, qr.top, qr.right - qr.left - U(6), qr.bottom - qr.top, g_fCapB, hq ? g_P.textHi : g_P.muted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, false);
     if (g_focusKey == 201) FocusRing(qr, U(8));
     AddHit(qr, 201, HK_NAV, []() { PostMessageW(g_hwnd, WM_COMMAND, IDM_EXIT, 0); });
+    A11y(201, L"Quit lily", UIA_ButtonControlTypeId);
     RECT ur = RC(U(18), fy + U(78), SB - U(18), fy + U(102));
     bool hu = Hot(202);
     Tx(L"Check for updates", ur.left + U(8), ur.top, ur.right - ur.left - U(8), ur.bottom - ur.top, g_fCap, hu ? g_P.textHi : g_P.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
     if (g_focusKey == 202) FocusRing(ur, U(8));
     AddHit(ur, 202, HK_NAV, []() { OpenUrl(kReleasesUrl); });
+    A11y(202, L"Check for updates", UIA_HyperlinkControlTypeId);
 }
 
 // ---- page headers ----------------------------------------------------------------------------------------
@@ -160,6 +176,9 @@ static void DrawHeader(int x0, int x1) {
     int p = g_uiPage;
     if (p == PG_WELCOME) return;
     Tx(kTitles[p], x0, U(24), U(360), U(42), g_fTitle, g_P.textHi, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
+    g_pageTitleA11y = A11yNode{};
+    g_pageTitleA11y.key = 7777; g_pageTitleA11y.name = std::wstring(kTitles[p]) + L". " + kSubs[p]; g_pageTitleA11y.role = UIA_TextControlTypeId;
+    g_pageTitleA11y.text = true; g_pageTitleA11y.r = RC(x0, U(24), x0 + U(420), U(90));
     int right = x1, subRight = x0 + U(520);
     if (p == PG_HISTORY) {
         std::wstring label = g_cfg.historyDays == 0 ? L"Kept forever" : L"Kept " + Nb(std::to_wstring(g_cfg.historyDays), g_cfg.historyDays == 1 ? L"day" : L"days");
@@ -297,6 +316,7 @@ static void PaintWindow(int w, int h) {
         GdiFlush();
     }
     HideUnusedEdits();
+    PublishA11y();
 }
 
 // ---- theme and dpi ------------------------------------------------------------------------------------------------
@@ -388,6 +408,12 @@ static std::wstring PickFolder() {
 
 // ---- keyboard focus ---------------------------------------------------------------------------------------------------
 static bool Focusable(const Hit& h) { return h.kind != HK_POP && h.kind != HK_SCRIM && h.kind != HK_ITEM; }
+// scrolls a page so the focused row is on screen
+static void EnsureVisible(const Hit& h) {
+    if (h.kind == HK_NAV || h.kind == HK_TAB || h.kind == HK_LINK || g_uiPage == PG_HISTORY || g_uiPage == PG_MEETINGS) return;
+    if (h.r.top < g_viewTop + U(8)) g_scroll[g_uiPage] = std::max(0, g_scroll[g_uiPage] - (g_viewTop + U(8) - (int)h.r.top));
+    else if (h.r.bottom > g_viewBot - U(8)) g_scroll[g_uiPage] += (int)h.r.bottom - (g_viewBot - U(8));
+}
 static void FocusStep(int dir, int fromKey) {
     std::vector<int> order;
     for (auto& h : g_hits) if (Focusable(h)) order.push_back(h.key);
@@ -398,13 +424,12 @@ static void FocusStep(int dir, int fromKey) {
     int key = order[(size_t)next];
     g_focusKey = key;
     const Hit* h = HitByKey(key);
-    if (h && h->kind == HK_EDIT) { g_focusKey = -1; h->act(); }
-    else if (g_mainWnd) SetFocus(g_mainWnd);
-    // keep the focused row on screen
-    if (h && h->kind != HK_NAV && h->kind != HK_TAB && h->kind != HK_LINK && g_uiPage != PG_HISTORY && g_uiPage != PG_MEETINGS) {
-        if (h->r.top < g_viewTop + U(8)) g_scroll[g_uiPage] = std::max(0, g_scroll[g_uiPage] - (g_viewTop + U(8) - (int)h->r.top));
-        else if (h->r.bottom > g_viewBot - U(8)) g_scroll[g_uiPage] += (int)h->r.bottom - (g_viewBot - U(8));
-    }
+    if (h && h->kind == HK_EDIT) {
+        g_focusKey = -1;
+        if (h->hidden) g_pendingEditKey = key; else h->act();
+    } else if (g_mainWnd) SetFocus(g_mainWnd);
+    A11yFocusChanged();
+    if (h) EnsureVisible(*h);
 }
 static void ScrollBy(int dy) {
     int p = g_uiPage;
@@ -462,6 +487,20 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_ERASEBKGND: return 1;
+    case WM_GETOBJECT:
+        if ((LONG)lp == (LONG)UiaRootObjectId) return UiaReturnRawElementProvider(hwnd, wp, lp, static_cast<IRawElementProviderSimple*>(A11yRootProvider()));
+        break;
+    case WM_A11Y_ACT: {   // a screen reader invoked, toggled or selected something
+        const Hit* h = HitByKey((int)wp);
+        if (h && h->act) { auto act = h->act; act(); }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_A11Y_FOCUS:
+        g_focusKey = (int)wp;
+        if (const Hit* h = HitByKey((int)wp)) EnsureVisible(*h);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case WM_DPICHANGED: {
         ApplyDpi(HIWORD(wp));
         RECT* r = (RECT*)lp;
@@ -666,6 +705,7 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ShowWindow(hwnd, SW_HIDE);
         return 0;
     case WM_DESTROY:
+        UiaReturnRawElementProvider(hwnd, 0, 0, nullptr); // lets automation clients drop their references
         KillTimer(hwnd, IDT_UIHOVER);
         g_mainWnd = nullptr;
         for (auto& e : g_ed) e = nullptr;

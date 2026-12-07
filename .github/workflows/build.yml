@@ -28,6 +28,10 @@ jobs:
         run: |
           .\lily.exe --ui-test | Tee-Object -FilePath uitest.txt
           if ($LASTEXITCODE -ne 0) { throw "ui-test failed ($LASTEXITCODE)" }
+      - name: UI Automation test
+        shell: pwsh
+        continue-on-error: true
+        run: .\test-uia.ps1
       - name: MCP test
         shell: pwsh
         run: .\test-mcp.ps1

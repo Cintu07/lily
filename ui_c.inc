@@ -381,7 +381,7 @@ static void DeleteMeeting(int idx) {
 
 // a scrolling list of items inside a rectangle. returns nothing, registers one hit per visible item
 template <class F>
-static void ListPane(const RECT& pane, int count, int itemH, int& scroll, int hitBase, std::function<void(int)> pick, F drawItem) {
+static void ListPane(const RECT& pane, int count, int itemH, int& scroll, int hitBase, std::function<void(int)> pick, std::function<std::wstring(int)> nameOf, int selected, F drawItem) {
     int total = count * itemH, viewH = pane.bottom - pane.top;
     scroll = std::max(0, std::min(scroll, std::max(0, total - viewH)));
     int oL = g_clipL, oR = g_clipR, oT = g_clipT, oB = g_clipB;
@@ -396,6 +396,7 @@ static void ListPane(const RECT& pane, int count, int itemH, int& scroll, int hi
         hr.top = std::max(hr.top, pane.top); hr.bottom = std::min(hr.bottom, pane.bottom);
         int idx = i;
         AddHit(hr, hitBase + i, HK_ITEM, [pick, idx]() { pick(idx); }, true);
+        A11y(hitBase + i, nameOf(idx), UIA_ListItemControlTypeId, idx == selected ? 1 : 0);
     }
     if (total > viewH) {
         int trackH = viewH - U(8), thumbH = std::max(U(28), trackH * viewH / total);
@@ -498,7 +499,9 @@ static void DrawHistoryPage(int x0, int x1, int top, int bottom) {
         return;
     }
     time_t now = time(nullptr);
-    ListPane(pane, (int)g_hist.size(), U(66), g_histScroll, 2000, [](int i) { g_histSel = i; g_detailScroll = 0; }, [&](int i, const RECT& ir, bool hot) {
+    ListPane(pane, (int)g_hist.size(), U(66), g_histScroll, 2000, [](int i) { g_histSel = i; g_detailScroll = 0; },
+             [](int i) { const HistEntry& e = g_hist[(size_t)i]; return e.text + (e.app.empty() ? L"" : L", " + e.app) + L", " + AgoText(e.when, time(nullptr)); }, g_histSel,
+             [&](int i, const RECT& ir, bool hot) {
         const HistEntry& e = g_hist[(size_t)i];
         std::wstring one = e.text;
         for (auto& c : one) if (c == L'\n') c = L' ';
@@ -531,7 +534,9 @@ static void DrawMeetingsRecordings(int x0, int x1, int top, int bottom) {
     int listW = std::min(U(300), (x1 - x0) * 38 / 100), gap = U(16);
     RECT pane = RC(x0, top, x0 + listW, bottom);
     RECT detail = RC(x0 + listW + gap, top, x1, bottom);
-    ListPane(pane, (int)g_meets.size(), U(66), g_meetScroll, 3000, [](int i) { g_meetSel = i; g_detailScroll = 0; }, [&](int i, const RECT& ir, bool hot) {
+    ListPane(pane, (int)g_meets.size(), U(66), g_meetScroll, 3000, [](int i) { g_meetSel = i; g_detailScroll = 0; },
+             [](int i) { return L"Meeting " + g_meets[(size_t)i].title + L", " + g_meets[(size_t)i].when; }, g_meetSel,
+             [&](int i, const RECT& ir, bool hot) {
         const MeetItem& m = g_meets[(size_t)i];
         std::wstring sum = SectionOf(m.text, L"Summary").empty() ? L"" : L" \u00B7 summary";
         DrawListItem(ir, i == g_meetSel, hot, m.title, L"Meeting" + sum, m.when, IC_PEOPLE);
@@ -608,6 +613,7 @@ static void DrawLabsPage(int x0, int x1, int top, int bottom) {
         if (g_focusKey == key) FocusRing(r, U(16));
         int cc = c;
         AddHit(r, key, HK_CHIP, [cc]() { g_labCat = cc; });
+        A11y(key, label + L", " + count, UIA_TabItemControlTypeId, on ? 1 : 0);
         cx += w + U(8);
     }
     y += U(48);
@@ -637,6 +643,7 @@ static void DrawLabsPage(int x0, int x1, int top, int bottom) {
         if (g_focusKey == key) FocusRing(r, U(16));
         Lab* pl = &l;
         AddHit(r, key, HK_ROW, [pl]() { bool v = !*pl->flag; *pl->flag = v; if (v && pl->enable) pl->enable(); Changed(); });
+        A11y(key, std::wstring(l.title), UIA_CheckBoxControlTypeId, *l.flag ? 1 : 0, std::wstring(l.desc));
     }
     int rows = (n + 1) / 2;
     g_contentH = U(48) + rows * (cardH + U(14));

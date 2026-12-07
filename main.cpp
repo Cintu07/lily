@@ -16,6 +16,8 @@
 #include <audioclient.h>
 #include <endpointvolume.h>
 #include <audiopolicy.h>
+#include <uiautomation.h>
+#include <uiautomationcore.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include "sherpa/c-api.h"
 #include "textsteps.h"
@@ -3735,6 +3737,7 @@ static void DrawFallingPetals(int w, int h) {
 #include "ui_a.inc"
 #include "ui_b.inc"
 #include "ui_c.inc"
+#include "ui_e.inc"
 #include "ui_d.inc"
 
 // tray -------------------------------------------------------------------------
@@ -4438,6 +4441,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     int meetingSeconds = 10;
     bool annotTest = false;
     bool uiTest = false;
+    int uiHold = 0; // --ui-hold=N keeps the real window alive offscreen for N seconds, for tools that inspect it
     bool demoUi = false;
     bool demoDone = false;
     int testSeconds = 0;
@@ -4473,6 +4477,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
             if (cmd.find(L"--annotate-test") != std::wstring::npos) annotTest = true;
             if (meetingTest || annotTest) g_headless = true;
             if (cmd.find(L"--ui-test") != std::wstring::npos) { uiTest = true; g_headless = true; }
+            {
+                size_t uh = cmd.find(L"--ui-hold=");
+                if (uh != std::wstring::npos) { uiHold = std::max(1, _wtoi(cmd.c_str() + uh + 10)); g_headless = true; }
+            }
             if (cmd.find(L"--demo-ui") != std::wstring::npos) demoUi = true;
             if (cmd.find(L"--demo-done") != std::wstring::npos) demoDone = true;
         }
@@ -4556,7 +4564,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
                                 kOverClass, L"", WS_POPUP, 0, 0, g_pillW, g_pillH, nullptr, nullptr, hInst, nullptr);
 
     bool sapiFailed = false;
-    if (!uiTest && !(g_transcribeMode && g_cfg.neuralEngine)) sapiFailed = !InitSapi();
+    if (!uiTest && !uiHold && !(g_transcribeMode && g_cfg.neuralEngine)) sapiFailed = !InitSapi();
     if (sapiFailed) {
         if (checkMode || g_testMode || g_transcribeMode || meetingTest || annotTest || uiTest) { printf("SAPI init FAILED - see lily.log\n"); return 2; }
         MessageBoxW(g_hwnd, L"lily could not start the Windows speech recognizer.\n"
@@ -4617,6 +4625,28 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         return 0;
     }
 
+    if (uiHold) {
+        g_offscreenUi = true;
+        EnsureDir(g_cfg.cacheDir);
+        g_cfg.configPath = g_cfg.cacheDir + L"\\uihold.ini";
+        g_cfg.historyPath = g_cfg.cacheDir + L"\\uihold-history.txt";
+        g_cfg.meetingsDir = g_cfg.cacheDir + L"\\uihold-meetings";
+        EnsureDir(g_cfg.meetingsDir);
+        g_cfg.onboarded = true;
+        {
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, g_cfg.historyPath.c_str(), L"wb") == 0 && f) {
+                fputs("[2026-12-08 09:00:00] first one\t@slack\n[2026-12-08 09:10:00] second one\t@chrome\n", f);
+                fclose(f);
+            }
+        }
+        ShowMainWindow();
+        PumpFor(uiHold * 1000);
+        if (g_mainWnd) DestroyWindow(g_mainWnd);
+        DeleteFileW(g_cfg.historyPath.c_str());
+        DeleteFileW(g_cfg.configPath.c_str());
+        return 0;
+    }
     if (uiTest) {
         // drives the real window with synthetic mouse and keyboard input. settings go to a scratch ini, never the real one
         g_offscreenUi = true;
@@ -4694,6 +4724,28 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
             SendMessageW(g_mainWnd, WM_CAPTURE_KEY, VK_F5, 0);
             check("chords refuse keys that are not a letter or digit", g_cfg.pasteLastKey == 'V' && g_toast.live);
             g_toast.live = false;
+        }
+        {   // tab has to reach rows that start out below the fold, and bring them into view
+            SwitchPage(PG_OUTPUT);
+            PumpFor(200);
+            int target = keyOfRow(L"Dictate without processing");
+            bool reached = false;
+            std::string visited;
+            for (int i = 0; i < 80 && !reached; i++) {
+                HWND f = GetFocus(); // an edit box that has focus gets the key and hands it back, like in real use
+                SendMessageW((f && f != g_mainWnd && IsChild(g_mainWnd, f)) ? f : g_mainWnd, WM_KEYDOWN, VK_TAB, 0);
+                PumpFor(60);
+                reached = g_focusKey == target;
+                visited += std::to_string(g_focusKey) + " ";
+            }
+            if (!reached) printf("      target %d, visited %s\n", target, visited.c_str());
+            PumpFor(200);
+            check("tab reaches a row below the fold", reached);
+            const Hit* hh = HitByKey(target);
+            check("and scrolls it into view", hh && !hh->hidden && g_scroll[PG_OUTPUT] > 0);
+            g_focusKey = -1;
+            SwitchPage(PG_GENERAL);
+            PumpFor(100);
         }
         check("nav click opens History", click(102) && g_uiPage == PG_HISTORY);
         check("history lists newest first", g_hist.size() == 3 && g_hist[0].text == L"third one" && g_hist[1].app == L"chrome");

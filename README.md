@@ -25,7 +25,7 @@ while you talk, a soft capsule slips in at the top of the screen. a blossom sits
 
 double click the tray icon, or pick open lily. the sidebar has seven pages. they are general, output, history, meetings, annotate, engines and labs. settings apply and save the moment you change them, so there is no save button.
 
-every screen is built from the same few parts, so once you know one you know all of them. a row has an icon, a title, one line of help and a control on the right. a switch flips on a click anywhere in its row. a value opens a list. a key cap records a new key. the whole window works from the keyboard. tab or shift tab moves a visible ring between things, enter or space uses the one with the ring, arrows move through lists and dropdowns, and escape closes them.
+every screen is built from the same few parts, so once you know one you know all of them. the window also describes itself to screen readers through ui automation. each switch, button, tab, list item and text box has a name, a role and its help text, and rows scrolled out of view stay reachable. a row has an icon, a title, one line of help and a control on the right. a switch flips on a click anywhere in its row. a value opens a list. a key cap records a new key. the whole window works from the keyboard. tab or shift tab moves a visible ring between things, enter or space uses the one with the ring, arrows move through lists and dropdowns, and escape closes them.
 
 ![the output page with the live try box](docs/output.png)
 
@@ -172,9 +172,9 @@ records mic and system audio for 60 seconds and writes the meeting file. it is t
 lily.exe --selftest
 lily.exe --ui-test
 ```
-the first runs the text steps, the key state machines, history lines, meeting files, search and parsers against fixed inputs, 65 checks, with no window and no audio device. the second opens the real settings window far outside every monitor and drives it with synthetic clicks, typed text and key presses, 31 checks, and times one frame. it writes to a scratch ini and never touches yours.
+the first runs the text steps, the key state machines, history lines, meeting files, search and parsers against fixed inputs, 65 checks, with no window and no audio device. the second opens the real settings window far outside every monitor and drives it with synthetic clicks, typed text and key presses, 33 checks, and times one frame. it writes to a scratch ini and never touches yours.
 
-`test-mcp.ps1` starts the mcp server on a made up meeting in a scratch folder, asks it for chapters, saves a summary through `set_summary`, and checks the file.
+`test-uia.ps1` starts the window with `--ui-hold`, which keeps it alive far outside every monitor, and reads it through the ui automation client built into windows. it selects tabs, toggles a switch, opens a dropdown and reads history entries, 22 checks. `test-mcp.ps1` starts the mcp server on a made up meeting in a scratch folder, asks it for chapters, saves a summary through `set_summary`, and checks the file.
 
 ```
 lily.exe --render-pill bar.bmp
@@ -268,7 +268,7 @@ the fetch script downloads the sherpa-onnx runtime into `sherpa\` and a model in
 
 to install for your user, run `install.ps1`. it copies the exe, the neural files, and a start menu shortcut into `%LOCALAPPDATA%\lily`. `install.ps1 -Uninstall` removes all of it, including history and settings.
 
-every push builds on a windows runner, runs `--selftest`, `--ui-test` and `test-mcp.ps1`, and uploads the exe as a build artifact.
+every push builds on a windows runner, runs `--selftest`, `--ui-test`, `test-uia.ps1` and `test-mcp.ps1`, and uploads the exe as a build artifact.
 
 the sherpa-onnx header in `sherpa\c-api.h` comes from the sherpa-onnx project at k2-fsa, apache 2.0.
 
@@ -286,7 +286,7 @@ the settings window has no child controls except its text boxes. each frame rebu
 
 windows only. the audio, hotkey and window code is win32 throughout, so nothing carries over to another os without a rewrite of those parts.
 
-the settings window is drawn by hand, so screen readers cannot see inside it. everything works from the keyboard and the text is high contrast, but there is no accessibility tree. an accessibility tree is the biggest gap.
+the accessibility tree has been checked with the ui automation client in powershell, not yet with narrator or nvda, so expect rough edges there. tab order follows the screen from top to bottom.
 
 sapi accuracy is basic and the neural engine does not stream. the whisper `.en` models and parakeet only do english, so a language picked for them has no effect.
 
