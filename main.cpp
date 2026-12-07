@@ -71,6 +71,9 @@ static bool g_enabled   = true;
 static bool g_listening = false;
 static bool g_finishing = false; // released key, waiting for final reco events
 static bool g_testMode  = false;
+struct Seg { double start; std::wstring text; };
+static std::vector<Seg> g_sapiSegs;
+static bool g_segmentOutput = false; // --segments: print [mm:ss] lines instead of one block
 static bool g_transcribeMode = false;
 static std::wstring g_transcribePath;
 static ISpStream* g_fileStream = nullptr;
@@ -103,6 +106,9 @@ struct Config {
     std::string neuralLanguage = "en";
     std::string language; // empty/auto = system default recognizer; e.g. en-US, es-ES, de-DE
     std::string grammar = "basic"; // raw | basic | polished transcript cleanup
+    std::string neuralModel = "sherpa-whisper-tiny.en"; // folder name inside the models folder
+    bool startWithWindows = false;
+    int  historyDays = 0; // 0 keeps everything, otherwise prune older entries on start
     int  neuralThreads = 2;
     std::wstring neuralModelDir;
     std::wstring exeDir, configPath, historyPath, logPath, replacementsPath, vocabPath, meetingsDir, apiTokenPath;
@@ -292,6 +298,7 @@ static std::wstring RunScriptStep(const std::wstring& text);
 static std::wstring PolishGrammar(std::wstring text) {
     const wchar_t* drop[] = {L"you know", L"i mean", L"basically", L"literally"};
     for (auto* p : drop) ReplacePhraseInsensitive(text, p, L"");
+    text = CleanupSpacing(text);
     // drop a word when the previous word is the same word ("the the")
     std::wstring out;
     std::wstring prevKey;
@@ -490,6 +497,9 @@ static void LoadConfig() {
         else if (key == "api_port")          g_cfg.apiPort     = atoi(val.c_str());
         else if (key == "engine")            g_cfg.neuralEngine = (val == "neural");
         else if (key == "neural_model_dir")  g_cfg.neuralModelDir = Wide(val);
+        else if (key == "neural_model")      { g_cfg.neuralModel = val; g_cfg.neuralModelDir = g_cfg.exeDir + L"\\models\\" + Wide(val); }
+        else if (key == "start_with_windows") g_cfg.startWithWindows = (val == "1");
+        else if (key == "history_days")      g_cfg.historyDays = atoi(val.c_str());
         else if (key == "neural_threads")    g_cfg.neuralThreads = atoi(val.c_str());
         else if (key == "neural_language")   g_cfg.neuralLanguage = val;
         else if (key == "language")          g_cfg.language     = val;
@@ -511,6 +521,38 @@ static void AppendHistory(const std::wstring& text) {
     fprintf(f, "[%04d-%02d-%02d %02d:%02d:%02d] %s\n", tmv.tm_year+1900, tmv.tm_mon+1, tmv.tm_mday,
             tmv.tm_hour, tmv.tm_min, tmv.tm_sec, Narrow(text).c_str());
     fclose(f);
+}
+
+// drop history lines older than historyDays (0 keeps everything). Lines without a
+// leading [yyyy-mm-dd hh:mm:ss] stamp are kept.
+static int PruneHistory(int days) {
+    if (days <= 0) return 0;
+    std::wstring content = ReadTextFileUtf8(g_cfg.historyPath);
+    if (content.empty()) return 0;
+    time_t cutoff = time(nullptr) - (time_t)days * 86400;
+    std::string kept;
+    int dropped = 0;
+    for (auto& line : SplitLines(content)) {
+        if (TrimW(line).empty()) continue;
+        int Y, M, D, h, m, s;
+        std::string n = Narrow(line);
+        bool drop = false;
+        if (sscanf_s(n.c_str(), "[%d-%d-%d %d:%d:%d]", &Y, &M, &D, &h, &m, &s) == 6) {
+            struct tm tmv{};
+            tmv.tm_year = Y - 1900; tmv.tm_mon = M - 1; tmv.tm_mday = D;
+            tmv.tm_hour = h; tmv.tm_min = m; tmv.tm_sec = s; tmv.tm_isdst = -1;
+            drop = mktime(&tmv) < cutoff;
+        }
+        if (drop) dropped++; else kept += n + "\n";
+    }
+    if (dropped) {
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, g_cfg.historyPath.c_str(), L"wb") == 0 && f) {
+            fwrite(kept.data(), 1, kept.size(), f);
+            fclose(f);
+        }
+    }
+    return dropped;
 }
 
 // clipboard + paste ----------------------------------------------------------
@@ -880,6 +922,34 @@ static SherpaApi g_sherpa;
 static const SherpaOnnxOfflineRecognizer* g_neuralRec = nullptr;
 static bool g_neuralTried = false;
 static bool g_neuralListening = false;
+// A model folder is any folder holding an encoder, a decoder and a tokens file.
+// A joiner file marks a transducer (parakeet), otherwise it is treated as whisper.
+// int8 files win over fp32 ones when both are there.
+struct ModelFiles { std::wstring encoder, decoder, joiner, tokens; bool transducer = false, ok = false; };
+static ModelFiles FindModelFiles(const std::wstring& dir) {
+    ModelFiles mf;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return mf;
+    auto better = [](const std::wstring& cur, const std::wstring& cand) {
+        if (cur.empty()) return true;
+        return LowerW(cand).find(L"int8") != std::wstring::npos &&
+               LowerW(cur).find(L"int8") == std::wstring::npos;
+    };
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring name = fd.cFileName, low = LowerW(name), full = dir + L"\\" + name;
+        bool onnx = low.size() > 5 && low.compare(low.size() - 5, 5, L".onnx") == 0;
+        if (onnx && low.find(L"encoder") != std::wstring::npos && better(mf.encoder, name)) mf.encoder = full;
+        else if (onnx && low.find(L"decoder") != std::wstring::npos && better(mf.decoder, name)) mf.decoder = full;
+        else if (onnx && low.find(L"joiner") != std::wstring::npos && better(mf.joiner, name)) mf.joiner = full;
+        else if (low.size() >= 10 && low.compare(low.size() - 10, 10, L"tokens.txt") == 0) mf.tokens = full;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    mf.transducer = !mf.joiner.empty();
+    mf.ok = !mf.encoder.empty() && !mf.decoder.empty() && !mf.tokens.empty();
+    return mf;
+}
 static bool EnsureNeural() {
     if (g_neuralRec) return true;
     if (g_neuralTried) return false;
@@ -902,31 +972,50 @@ static bool EnsureNeural() {
         Log("neural: sherpa-onnx exports missing");
         return false;
     }
-    static std::string sEnc, sDec, sTok;
-    sEnc = Narrow(g_cfg.neuralModelDir + L"\\tiny.en-encoder.int8.onnx");
-    sDec = Narrow(g_cfg.neuralModelDir + L"\\tiny.en-decoder.int8.onnx");
-    sTok = Narrow(g_cfg.neuralModelDir + L"\\tiny.en-tokens.txt");
+    ModelFiles mf = FindModelFiles(g_cfg.neuralModelDir);
+    if (!mf.ok) {
+        Log("neural: no usable model in the model folder (need encoder, decoder, tokens)");
+        return false;
+    }
+    static std::string sEnc, sDec, sJoin, sTok;
+    sEnc = Narrow(mf.encoder);
+    sDec = Narrow(mf.decoder);
+    sJoin = Narrow(mf.joiner);
+    sTok = Narrow(mf.tokens);
     SherpaOnnxOfflineRecognizerConfig cfg{};
     cfg.feat_config.sample_rate = 16000;
     cfg.feat_config.feature_dim = 80;
-    cfg.model_config.whisper.encoder = sEnc.c_str();
-    cfg.model_config.whisper.decoder = sDec.c_str();
-    cfg.model_config.whisper.language = g_cfg.neuralLanguage.c_str();
-    cfg.model_config.whisper.task = "transcribe";
-    cfg.model_config.whisper.tail_paddings = 0;
+    if (mf.transducer) {
+        // nemo style transducer such as parakeet tdt
+        cfg.model_config.transducer.encoder = sEnc.c_str();
+        cfg.model_config.transducer.decoder = sDec.c_str();
+        cfg.model_config.transducer.joiner = sJoin.c_str();
+        cfg.model_config.model_type = "nemo_transducer";
+    } else {
+        cfg.model_config.whisper.encoder = sEnc.c_str();
+        cfg.model_config.whisper.decoder = sDec.c_str();
+        cfg.model_config.whisper.language = g_cfg.neuralLanguage.c_str();
+        cfg.model_config.whisper.task = "transcribe";
+        cfg.model_config.whisper.tail_paddings = 0;
+        cfg.model_config.model_type = "";
+    }
     cfg.model_config.tokens = sTok.c_str();
     cfg.model_config.num_threads = g_cfg.neuralThreads > 0 ? g_cfg.neuralThreads : 2;
     cfg.model_config.debug = 0;
     cfg.model_config.provider = "cpu";
-    cfg.model_config.model_type = "";
     cfg.model_config.modeling_unit = "";
     cfg.model_config.bpe_vocab = "";
     cfg.decoding_method = "greedy_search";
     cfg.max_active_paths = 4;
     g_neuralRec = g_sherpa.create(&cfg);
     if (!g_neuralRec) { Log("neural: SherpaOnnxCreateOfflineRecognizer failed (check model files)"); return false; }
-    Log("neural backend ready (sherpa-onnx whisper)");
+    Log(mf.transducer ? "neural backend ready (sherpa-onnx transducer)" : "neural backend ready (sherpa-onnx whisper)");
     return true;
+}
+static void ResetNeural() {
+    if (g_neuralRec && g_sherpa.destroyRec) g_sherpa.destroyRec(g_neuralRec);
+    g_neuralRec = nullptr;
+    g_neuralTried = false;
 }
 static std::wstring NeuralTranscribeSamples(const std::vector<float>& samples) {
     if (samples.empty() || !EnsureNeural()) return {};
@@ -1101,15 +1190,75 @@ static bool WriteWav16k(const std::wstring& path, const std::vector<float>& samp
     fclose(f);
     return true;
 }
+// speech segmentation: energy based, so meeting transcripts get timestamps ---------
+static std::wstring FormatClock(double sec) {
+    int s = (int)sec;
+    wchar_t b[32];
+    if (s >= 3600) _snwprintf_s(b, 32, _TRUNCATE, L"%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60);
+    else _snwprintf_s(b, 32, _TRUNCATE, L"%02d:%02d", s / 60, s % 60);
+    return b;
+}
+// returns [start, end) sample ranges that contain speech
+static std::vector<std::pair<size_t, size_t>> DetectSpeech(const std::vector<float>& s) {
+    const size_t frame = 480; // 30 ms at 16 kHz
+    std::vector<std::pair<size_t, size_t>> out;
+    size_t nf = s.size() / frame;
+    if (nf < 4) { if (!s.empty()) out.push_back({0, s.size()}); return out; }
+    std::vector<float> rms(nf);
+    for (size_t f = 0; f < nf; f++) {
+        double acc = 0;
+        for (size_t i = 0; i < frame; i++) { double v = s[f * frame + i]; acc += v * v; }
+        rms[f] = (float)sqrt(acc / frame);
+    }
+    std::vector<float> sorted = rms;
+    std::sort(sorted.begin(), sorted.end());
+    float floorLevel = sorted[nf / 5];
+    float thr = std::max(0.006f, floorLevel * 3.5f);
+    const size_t hang = 13, minLen = 8, pad = 5, maxLen = 900; // frames
+    long start = -1, lastSpeech = -1;
+    auto flush = [&](long a, long b) {
+        if (a < 0 || (size_t)(b - a + 1) < minLen) return;
+        size_t from = (size_t)std::max<long>(0, a - (long)pad);
+        size_t to = std::min(nf, (size_t)b + 1 + pad);
+        while (to - from > maxLen) {
+            out.push_back({from * frame, (from + maxLen) * frame});
+            from += maxLen;
+        }
+        out.push_back({from * frame, to * frame});
+    };
+    for (size_t f = 0; f < nf; f++) {
+        bool speech = rms[f] > thr;
+        if (speech) { if (start < 0) start = (long)f; lastSpeech = (long)f; }
+        else if (start >= 0 && (long)f - lastSpeech > (long)hang) { flush(start, lastSpeech); start = -1; }
+    }
+    if (start >= 0) flush(start, lastSpeech);
+    return out;
+}
+static void NeuralSegments(const std::vector<float>& samples, std::vector<Seg>& out) {
+    out.clear();
+    for (auto& r : DetectSpeech(samples)) {
+        std::vector<float> part(samples.begin() + r.first, samples.begin() + r.second);
+        std::wstring t = NeuralTranscribeSamples(part);
+        if (!t.empty()) out.push_back({(double)r.first / 16000.0, t});
+    }
+}
+static void NeuralSegmentsFromFile(const std::wstring& path, std::vector<Seg>& out) {
+    out.clear();
+    std::wstring wavPath, tempPath;
+    if (!DecodeToWav16k(path, wavPath, tempPath)) return;
+    std::vector<float> samples;
+    if (ReadWav16k(wavPath, samples)) NeuralSegments(samples, out);
+    if (!tempPath.empty()) DeleteFileW(tempPath.c_str());
+}
 // Transcribe a wav by running our own CLI in a child process and capturing
 // stdout. Used by the meeting/annotate workers so transcription never has
 // to fight the live recognizer in this process.
-static bool TranscribeViaSelf(const std::wstring& wavPath, bool neural, std::wstring& outText) {
+static bool TranscribeViaSelf(const std::wstring& wavPath, bool neural, std::wstring& outText, bool segments = false) {
     outText.clear();
     wchar_t exeBuf[MAX_PATH];
     DWORD en = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
     std::wstring exe(exeBuf, en);
-    std::wstring flag = neural ? L"--transcribe-neural" : L"--transcribe";
+    std::wstring flag = std::wstring(segments ? L"--segments " : L"") + (neural ? L"--transcribe-neural" : L"--transcribe");
     std::wstring cmd = L"\"" + exe + L"\" " + flag + L" \"" + wavPath + L"\"";
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
@@ -1505,7 +1654,11 @@ static std::string StemToken(std::string t) {
         return t.size() > n && t.compare(t.size() - n, n, suf) == 0;
     };
     if (t.size() > 4 && ends("ies")) { t.resize(t.size() - 3); t += "y"; }
-    else if (t.size() > 5 && ends("ing")) t.resize(t.size() - 3);
+    else if (t.size() > 5 && ends("ing")) {
+        t.resize(t.size() - 3);
+        // running -> runn -> run
+        if (t.size() > 2 && t[t.size() - 1] == t[t.size() - 2] && !strchr("aeiouls", t.back())) t.pop_back();
+    }
     else if (t.size() > 4 && ends("ed")) t.resize(t.size() - 2);
     else if (t.size() > 4 && ends("es")) t.resize(t.size() - 2);
     else if (t.size() > 3 && ends("s") && !ends("ss")) t.resize(t.size() - 1);
@@ -2099,16 +2252,69 @@ static DWORD WINAPI SysCaptureProc(LPVOID) {
     CoUninitialize();
     return 0;
 }
+// meeting markdown: two tracks merged by time, "you" is the mic and "them" is system audio
+struct MeetLine { double t; std::wstring who, text; };
+static bool ParseSegLine(const std::wstring& line, double& t, std::wstring& text) {
+    if (line.size() < 4 || line[0] != L'[') return false;
+    size_t close = line.find(L']');
+    if (close == std::wstring::npos) return false;
+    std::vector<int> parts;
+    int cur = 0; bool any = false;
+    for (size_t i = 1; i < close; i++) {
+        if (iswdigit(line[i])) { cur = cur * 10 + (line[i] - L'0'); any = true; }
+        else if (line[i] == L':' && any) { parts.push_back(cur); cur = 0; any = false; }
+        else return false;
+    }
+    if (!any) return false;
+    parts.push_back(cur);
+    t = parts.size() == 3 ? parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
+      : parts.size() == 2 ? parts[0] * 60.0 + parts[1] : parts[0];
+    text = TrimW(line.substr(close + 1));
+    return !text.empty();
+}
+static void CollectMeetLines(const std::wstring& out, const wchar_t* who, std::vector<MeetLine>& dst) {
+    double lastT = 0;
+    for (auto& raw : SplitLines(out)) {
+        std::wstring line = TrimW(raw);
+        if (line.empty()) continue;
+        double t; std::wstring text;
+        if (ParseSegLine(line, t, text)) { lastT = t; dst.push_back({t, who, text}); }
+        else dst.push_back({lastT, who, line}); // untimed output keeps its place after the last stamp
+    }
+}
+static std::wstring BuildMeetingMarkdown(const std::wstring& id, const std::wstring& micOut, const std::wstring& sysOut) {
+    std::vector<MeetLine> lines;
+    CollectMeetLines(micOut, L"you", lines);
+    CollectMeetLines(sysOut, L"them", lines);
+    std::stable_sort(lines.begin(), lines.end(), [](const MeetLine& a, const MeetLine& b) { return a.t < b.t; });
+    std::wstring md = L"Meeting " + id + L"\n\n## Transcript\n";
+    for (auto& l : lines) md += L"[" + FormatClock(l.t) + L"] " + l.who + L": " + l.text + L"\n";
+    // notes are a plain keyword pass over the transcript, not a summary model
+    static const wchar_t* cues[] = {L"we need to", L"i will", L"i'll", L"let's", L"action item", L"deadline",
+                                    L"follow up", L"todo", L"to do", L"next step", L"by monday", L"by tuesday",
+                                    L"by wednesday", L"by thursday", L"by friday", L"by tomorrow"};
+    std::wstring items;
+    for (auto& l : lines) {
+        std::wstring low = LowerW(l.text);
+        for (auto* c : cues)
+            if (low.find(c) != std::wstring::npos) {
+                items += L"- [" + FormatClock(l.t) + L"] " + l.who + L": " + l.text + L"\n";
+                break;
+            }
+    }
+    md += L"\n## Notes\n";
+    if (!items.empty()) md += L"Possible action items (keyword match):\n" + items;
+    return md;
+}
 struct MeetingJob { std::wstring id, micPath, sysPath, mdPath; };
 static DWORD WINAPI MeetingWorkerProc(LPVOID param) {
     auto* job = (MeetingJob*)param;
     std::wstring micText, sysText;
-    if (!job->micPath.empty()) TranscribeViaSelf(job->micPath, g_cfg.neuralEngine, micText);
-    if (!job->sysPath.empty()) TranscribeViaSelf(job->sysPath, g_cfg.neuralEngine, sysText);
+    if (!job->micPath.empty()) TranscribeViaSelf(job->micPath, g_cfg.neuralEngine, micText, true);
+    if (!job->sysPath.empty()) TranscribeViaSelf(job->sysPath, g_cfg.neuralEngine, sysText, true);
     if (!job->micPath.empty()) DeleteFileW(job->micPath.c_str());
     if (!job->sysPath.empty()) DeleteFileW(job->sysPath.c_str());
-    std::wstring content = L"Meeting " + job->id + L"\n\n## Mic\n" + micText +
-                           L"\n\n## System\n" + sysText + L"\n\n## Notes\n";
+    std::wstring content = BuildMeetingMarkdown(job->id, micText, sysText);
     FILE* f = nullptr;
     if (_wfopen_s(&f, job->mdPath.c_str(), L"wb") == 0 && f) {
         std::string bytes = Narrow(content);
@@ -2419,8 +2625,37 @@ enum UiId : UINT {
     IDC_ENGSAPI, IDC_ENGNEURAL, IDC_FETCHNEURAL, IDC_OPENMODELS,
     IDC_MEETINGBTN, IDC_OPENMEET, IDC_MEETLIST,
     IDC_CAPTURE, IDC_API, IDC_APIPORT, IDC_SAVE,
-    IDC_LANG, IDC_GRAMMAR,
+    IDC_LANG, IDC_GRAMMAR, IDC_MODEL, IDC_STARTUP, IDC_CLEARHIST,
 };
+static void SetStartWithWindows(bool on) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return;
+    if (on) {
+        wchar_t exe[MAX_PATH];
+        DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring val = L"\"" + std::wstring(exe, n) + L"\"";
+        RegSetValueExW(key, L"lily", 0, REG_SZ, (const BYTE*)val.c_str(), (DWORD)((val.size() + 1) * sizeof(wchar_t)));
+    } else {
+        RegDeleteValueW(key, L"lily");
+    }
+    RegCloseKey(key);
+}
+static std::vector<std::wstring> g_modelNames; // folders under models\ that hold a usable model
+static void ScanModels() {
+    g_modelNames.clear();
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((g_cfg.exeDir + L"\\models\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        std::wstring n = fd.cFileName;
+        if (n == L"." || n == L"..") continue;
+        if (FindModelFiles(g_cfg.exeDir + L"\\models\\" + n).ok) g_modelNames.push_back(n);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(g_modelNames.begin(), g_modelNames.end());
+}
 struct LangOpt { const wchar_t* label; const char* code; };
 static const LangOpt kLangOpts[] = {
     {L"Auto (system default)", ""}, {L"English (US)", "en-US"}, {L"English (UK)", "en-GB"},
@@ -2466,8 +2701,9 @@ static void SaveConfigToFile() {
     fprintf(f, "api_port=%d\n", g_cfg.apiPort);
     fprintf(f, "neural_threads=%d\n", g_cfg.neuralThreads);
     fprintf(f, "neural_language=%s\n", g_cfg.neuralLanguage.c_str());
-    if (!g_cfg.neuralModelDir.empty())
-        fprintf(f, "neural_model_dir=%s\n", Narrow(g_cfg.neuralModelDir).c_str());
+    fprintf(f, "neural_model=%s\n", g_cfg.neuralModel.c_str());
+    fprintf(f, "start_with_windows=%d\n", (int)g_cfg.startWithWindows);
+    fprintf(f, "history_days=%d\n", g_cfg.historyDays);
     if (!g_cfg.ffmpegPath.empty())
         fprintf(f, "ffmpeg_path=%s\n", Narrow(g_cfg.ffmpegPath).c_str());
     if (!g_cfg.scriptCmd.empty())
@@ -2512,6 +2748,18 @@ static void SyncControlsFromCfg() {
     }
     HWND meet = GetDlgItem(g_mainWnd, IDC_MEETINGBTN);
     if (meet) SetWindowTextW(meet, g_meetingRec ? L"Stop meeting" : L"Start meeting");
+    chk(IDC_STARTUP, g_cfg.startWithWindows);
+    if (HWND mdl = GetDlgItem(g_mainWnd, IDC_MODEL)) {
+        ScanModels();
+        SendMessageW(mdl, CB_RESETCONTENT, 0, 0);
+        int sel = 0;
+        for (size_t i = 0; i < g_modelNames.size(); i++) {
+            SendMessageW(mdl, CB_ADDSTRING, 0, (LPARAM)g_modelNames[i].c_str());
+            if (g_modelNames[i] == Wide(g_cfg.neuralModel)) sel = (int)i;
+        }
+        if (g_modelNames.empty()) SendMessageW(mdl, CB_ADDSTRING, 0, (LPARAM)L"(no models installed)");
+        SendMessageW(mdl, CB_SETCURSEL, sel, 0);
+    }
     HWND lang = GetDlgItem(g_mainWnd, IDC_LANG);
     if (lang) {
         int sel = 0;
@@ -2540,6 +2788,13 @@ static void GatherControlsToCfg() {
     g_cfg.removeFillers = get(IDC_FILLERS);
     g_cfg.smartCaps = get(IDC_CAPS);
     g_cfg.apiEnabled = get(IDC_API);
+    if (GetDlgItem(g_mainWnd, IDC_STARTUP)) {
+        bool want = get(IDC_STARTUP);
+        if (want != g_cfg.startWithWindows) {
+            g_cfg.startWithWindows = want;
+            SetStartWithWindows(want);
+        }
+    }
     HWND port = GetDlgItem(g_mainWnd, IDC_APIPORT);
     if (port) {
         wchar_t b[32]{};
@@ -2555,12 +2810,18 @@ static void GatherControlsToCfg() {
             std::string primary = g_cfg.language.substr(0, 2);
             if (!primary.empty() && primary != g_cfg.neuralLanguage) {
                 g_cfg.neuralLanguage = primary;
-                if (g_neuralRec) {
-                    if (g_sherpa.destroyRec) g_sherpa.destroyRec(g_neuralRec);
-                    g_neuralRec = nullptr;
-                    g_neuralTried = false;
-                }
+                ResetNeural();
             }
+        }
+    }
+    HWND mdl = GetDlgItem(g_mainWnd, IDC_MODEL);
+    if (mdl) {
+        LRESULT sel = SendMessageW(mdl, CB_GETCURSEL, 0, 0);
+        if (sel >= 0 && sel < (LRESULT)g_modelNames.size() && g_modelNames[(size_t)sel] != Wide(g_cfg.neuralModel)) {
+            g_cfg.neuralModel = Narrow(g_modelNames[(size_t)sel]);
+            g_cfg.neuralModelDir = g_cfg.exeDir + L"\\models\\" + g_modelNames[(size_t)sel];
+            ResetNeural();
+            Log("neural model changed in settings");
         }
     }
     HWND gr = GetDlgItem(g_mainWnd, IDC_GRAMMAR);
@@ -2741,8 +3002,9 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (auto& o : kLangOpts) SendMessageW(lang, CB_ADDSTRING, 0, (LPARAM)o.label);
             SendMessageW(lang, CB_SETCURSEL, 0, 0);
         }
-        MakeUiCtrl(hwnd, L"BUTTON", L"Download neural files", BS_OWNERDRAW, 262, 452, 280, 46, IDC_FETCHNEURAL, 3);
-        MakeUiCtrl(hwnd, L"BUTTON", L"Open models folder", BS_OWNERDRAW, 562, 452, 230, 46, IDC_OPENMODELS, 3);
+        MakeUiCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 262, 336, 440, 200, IDC_MODEL, 3);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Download neural files", BS_OWNERDRAW, 262, 512, 280, 46, IDC_FETCHNEURAL, 3);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Open models folder", BS_OWNERDRAW, 562, 512, 230, 46, IDC_OPENMODELS, 3);
         // page 4: meetings
         MakeUiCtrl(hwnd, L"BUTTON", L"Start meeting", BS_OWNERDRAW, 262, 140, 280, 48, IDC_MEETINGBTN, 4);
         MakeUiCtrl(hwnd, L"BUTTON", L"Open meetings folder", BS_OWNERDRAW, 562, 140, 250, 48, IDC_OPENMEET, 4);
@@ -2751,7 +3013,8 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MakeUiCtrl(hwnd, L"BUTTON", L"Hotkey: F9", BS_OWNERDRAW, 262, 150, 320, 46, IDC_CAPTURE, 5);
         MakeUiCtrl(hwnd, L"BUTTON", L"Run the local HTTP API (127.0.0.1)", chk, 262, 232, 560, 28, IDC_API, 5);
         MakeUiCtrl(hwnd, L"EDIT", L"17890", WS_BORDER | ES_AUTOHSCROLL, 262, 278, 140, 32, IDC_APIPORT, 5);
-        MakeUiCtrl(hwnd, L"BUTTON", L"Save settings", BS_OWNERDRAW, 262, 344, 230, 46, IDC_SAVE, 5);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Start lily when I sign in to Windows", chk, 262, 328, 560, 28, IDC_STARTUP, 5);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Save settings", BS_OWNERDRAW, 262, 376, 230, 46, IDC_SAVE, 5);
         return 0;
     }
     case WM_PAINT: {
@@ -2838,18 +3101,20 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             UiDrawText(hdc, L"Transcript grammar:", 262, 514, 300, 24, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         } else if (g_uiPage == 3) {
             UiDrawText(hdc, L"Recognition language:", 262, 236, 500, 24, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            UiCard(hdc, 250, 330, 700, 96);
+            UiDrawText(hdc, L"Neural model:", 262, 308, 500, 24, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiCard(hdc, 250, 392, 700, 100);
             std::wstring dll = g_cfg.exeDir + L"\\sherpa\\sherpa-onnx-c-api.dll";
-            std::wstring enc = g_cfg.neuralModelDir + L"\\tiny.en-encoder.int8.onnx";
+            ModelFiles mf = FindModelFiles(g_cfg.neuralModelDir);
             std::wstring s1 = FileExistsW(dll) ? L"Runtime: sherpa-onnx DLL found." : L"Runtime: missing. Use Download neural files below.";
-            std::wstring s2 = FileExistsW(enc) ? L"Model: Whisper tiny.en int8 found." : L"Model: missing. Use Download neural files below.";
-            UiDrawText(hdc, s1, 274, 342, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            UiDrawText(hdc, s2, 274, 372, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            UiDrawText(hdc, L"Model folder: " + g_cfg.neuralModelDir, 274, 402, 650, 22, g_uiFontSmall, RGB(150, 150, 162), DT_LEFT | DT_SINGLELINE);
+            std::wstring s2 = mf.ok ? (mf.transducer ? L"Model: transducer (parakeet style) found." : L"Model: whisper found.")
+                                    : L"Model: missing. Use Download neural files below.";
+            UiDrawText(hdc, s1, 274, 402, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, s2, 274, 432, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, L"Folder: " + g_cfg.neuralModelDir, 274, 462, 650, 22, g_uiFontSmall, RGB(150, 150, 162), DT_LEFT | DT_SINGLELINE);
         } else if (g_uiPage == 5) {
-            UiCard(hdc, 250, 404, 700, 64);
+            UiCard(hdc, 250, 450, 700, 64);
             UiDrawText(hdc, L"API port changes need a restart. Engine, hotkey, and output settings apply right away. Save writes everything to lily.ini.",
-                       274, 416, 652, 44, g_uiFontSmall, RGB(180, 180, 192));
+                       274, 462, 652, 44, g_uiFontSmall, RGB(180, 180, 192));
             UiDrawText(hdc, L"Port:", 262, 282, 50, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
         EndPaint(hwnd, &ps);
@@ -2896,7 +3161,7 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        if ((id == IDC_LANG || id == IDC_GRAMMAR) && code == CBN_SELCHANGE) {
+        if ((id == IDC_LANG || id == IDC_GRAMMAR || id == IDC_MODEL) && code == CBN_SELCHANGE) {
             GatherControlsToCfg();
             Log("language or grammar changed in settings");
             return 0;
@@ -3105,6 +3370,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     } else if (g_listening || g_finishing) {
                         if (!g_buffer.empty()) g_buffer += L' ';
                         g_buffer += t;
+                        if (g_transcribeMode) g_sapiSegs.push_back({(double)ev.ullAudioStreamOffset / 32000.0, t});
                         g_liveText.clear();
                         if (g_overlay) InvalidateRect(g_overlay, nullptr, FALSE);
                     }
@@ -3303,6 +3569,122 @@ static bool RegisterClasses() {
     return true;
 }
 
+// --selftest: pure checks of the text pipeline, search, parsers and file helpers.
+// Never opens a window or an audio device, so it is safe to run anywhere (CI too).
+static int RunSelfTest() {
+    int failed = 0, total = 0;
+    auto check = [&](const char* name, bool ok, const std::string& detail = "") {
+        total++;
+        if (!ok) failed++;
+        printf("%s  %s%s%s\n", ok ? "pass" : "FAIL", name, detail.empty() ? "" : "  ", detail.c_str());
+    };
+    EnsureDir(g_cfg.cacheDir);
+    // output pipeline, with the cfg pinned so the user's lily.ini cannot change the result
+    g_cfg.spokenPunct = true; g_cfg.removeFillers = true; g_cfg.smartCaps = true;
+    g_cfg.scriptCmd.clear(); g_cfg.grammar = "basic";
+    auto pipe = [&](const wchar_t* in) { return Narrow(ApplyPipeline(in)); };
+    check("pipeline spoken punctuation", pipe(L"hello world comma this is a test period") == "Hello world, this is a test.",
+          pipe(L"hello world comma this is a test period"));
+    check("pipeline filler removal", pipe(L"um i think uh we should go") == "I think we should go",
+          pipe(L"um i think uh we should go"));
+    check("pipeline new line", pipe(L"one new line two") == "One\nTwo", pipe(L"one new line two"));
+    check("pipeline word boundary", pipe(L"it runs periodically period") == "It runs periodically.",
+          pipe(L"it runs periodically period"));
+    g_cfg.grammar = "raw";
+    check("grammar raw leaves words alone", pipe(L"hello period") == "hello period", pipe(L"hello period"));
+    g_cfg.grammar = "polished";
+    check("grammar polished", pipe(L"the the cat you know sat") == "The cat sat.", pipe(L"the the cat you know sat"));
+    g_cfg.grammar = "basic";
+    // clock and segment parsing
+    check("clock mm:ss", Narrow(FormatClock(65)) == "01:05");
+    check("clock h:mm:ss", Narrow(FormatClock(3725)) == "1:02:05");
+    double t = 0; std::wstring txt;
+    check("parse segment line", ParseSegLine(L"[01:05] hello there", t, txt) && t == 65 && txt == L"hello there");
+    check("parse rejects plain text", !ParseSegLine(L"hello there", t, txt));
+    // meeting markdown merge
+    {
+        std::wstring md = BuildMeetingMarkdown(L"x", L"[00:05] hello there\n[00:20] i will send the notes by friday",
+                                               L"[00:12] sounds good");
+        size_t a = md.find(L"hello there"), b = md.find(L"sounds good"), c = md.find(L"send the notes");
+        check("meeting merge order", a != std::wstring::npos && a < b && b < c);
+        check("meeting speaker labels", md.find(L"you: hello there") != std::wstring::npos &&
+                                        md.find(L"them: sounds good") != std::wstring::npos);
+        check("meeting action items", md.find(L"Possible action items") != std::wstring::npos);
+    }
+    // history pruning against a temp file
+    {
+        std::wstring saved = g_cfg.historyPath;
+        g_cfg.historyPath = g_cfg.cacheDir + L"\\selftest-history.txt";
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, g_cfg.historyPath.c_str(), L"wb") == 0 && f) {
+            fputs("[2020-01-01 10:00:00] old one\n[2999-01-01 10:00:00] far future\nno stamp line\n", f);
+            fclose(f);
+        }
+        int dropped = PruneHistory(30);
+        std::wstring after = ReadTextFileUtf8(g_cfg.historyPath);
+        check("history prune drops old keeps new", dropped == 1 && after.find(L"old one") == std::wstring::npos &&
+                                                   after.find(L"far future") != std::wstring::npos &&
+                                                   after.find(L"no stamp line") != std::wstring::npos);
+        DeleteFileW(g_cfg.historyPath.c_str());
+        g_cfg.historyPath = saved;
+    }
+    // search
+    {
+        std::vector<TranscriptEntry> es(3);
+        es[0].id = "a"; es[0].text = "we shipped the launch plan on friday"; es[0].title = "launch";
+        es[1].id = "b"; es[1].text = "grocery list eggs milk bread"; es[1].title = "groceries";
+        es[2].id = "c"; es[2].text = "running late for the standup"; es[2].title = "late";
+        auto hits = SearchEntries(es, "launch", 5);
+        check("search ranks match first", !hits.empty() && hits[0].second.id == "a");
+        auto stem = SearchEntries(es, "run", 5);
+        check("search stems running to run", !stem.empty() && stem[0].second.id == "c");
+        auto pre = SearchEntries(es, "ship", 5);
+        check("search prefix match", !pre.empty() && pre[0].second.id == "a");
+        check("search no match is empty", SearchEntries(es, "zebra", 5).empty());
+    }
+    // json helpers
+    {
+        std::string out;
+        check("json unicode escape", JsonExtractString("{\"q\":\"caf\\u00e9 \\\"x\\\"\"}", "q", out) && out == "caf\xC3\xA9 \"x\"", out);
+        check("json quote", JsonQuote("a\"b\n") == "\"a\\\"b\\n\"");
+        check("json int", JsonExtractInt("{\"limit\": 7}", "limit", 1) == 7);
+    }
+    // speech detection on a synthetic signal: 2s quiet, 1s tone, 2s quiet, 1s tone
+    {
+        std::vector<float> s;
+        auto tone = [&](double sec) { for (int i = 0; i < (int)(sec * 16000); i++) s.push_back((float)(0.3 * sin(i * 2.0 * 3.14159265 * 220.0 / 16000.0))); };
+        auto quiet = [&](double sec) { for (int i = 0; i < (int)(sec * 16000); i++) s.push_back((float)(0.0005 * ((i * 7919) % 200 - 100) / 100.0)); };
+        quiet(2); tone(1); quiet(2); tone(1);
+        auto r = DetectSpeech(s);
+        bool ok = r.size() == 2 && fabs(r[0].first / 16000.0 - 2.0) < 0.4 && fabs(r[1].first / 16000.0 - 5.0) < 0.4;
+        check("speech detection finds two segments", ok, "found " + std::to_string(r.size()));
+    }
+    // wav round trip and model folder detection use the cache folder, removed afterwards
+    EnsureDir(g_cfg.cacheDir);
+    {
+        std::wstring wp = g_cfg.cacheDir + L"\\selftest.wav";
+        std::vector<float> s(16000, 0.25f), back;
+        bool w = WriteWav16k(wp, s), r = ReadWav16k(wp, back);
+        check("wav write and read", w && r && back.size() == s.size() && fabs(back[100] - 0.25f) < 0.001f);
+        DeleteFileW(wp.c_str());
+    }
+    {
+        std::wstring dir = g_cfg.cacheDir + L"\\selftest-model";
+        EnsureDir(dir);
+        auto touch = [&](const wchar_t* n) { FILE* f = nullptr; if (_wfopen_s(&f, (dir + L"\\" + n).c_str(), L"wb") == 0 && f) fclose(f); };
+        touch(L"x-encoder.onnx"); touch(L"x-encoder.int8.onnx"); touch(L"x-decoder.int8.onnx"); touch(L"x-tokens.txt");
+        ModelFiles mf = FindModelFiles(dir);
+        check("model folder whisper layout", mf.ok && !mf.transducer && mf.encoder.find(L"int8") != std::wstring::npos);
+        touch(L"joiner.int8.onnx");
+        check("model folder transducer layout", FindModelFiles(dir).transducer);
+        for (auto* n : {L"x-encoder.onnx", L"x-encoder.int8.onnx", L"x-decoder.int8.onnx", L"x-tokens.txt", L"joiner.int8.onnx"})
+            DeleteFileW((dir + L"\\" + n).c_str());
+        RemoveDirectoryW(dir.c_str());
+    }
+    printf("\n%d of %d passed\n", total - failed, total);
+    return failed ? 1 : 0;
+}
+
 // mingw's windows-subsystem CRT wants a WinMain symbol; forward to wWinMain.
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int);
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nShow) {
@@ -3319,6 +3701,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     bool checkMode = false;
     bool mcpMode = false;
+    bool selfTest = false;
     bool meetingTest = false;
     int meetingSeconds = 10;
     bool annotTest = false;
@@ -3329,7 +3712,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     if (lpCmdLine) {
         std::wstring cmd = lpCmdLine;
         if (cmd.find(L"--check") != std::wstring::npos) checkMode = true;
-        if (cmd.find(L"--mcp") != std::wstring::npos) mcpMode = true;
+        if (cmd.find(L"--mcp") != std::wstring::npos || TrimW(cmd) == L"mcp") mcpMode = true;
+        if (cmd.find(L"--segments") != std::wstring::npos) g_segmentOutput = true;
+        if (cmd.find(L"--selftest") != std::wstring::npos) selfTest = true;
         {
             size_t mp = cmd.find(L"--meeting-record");
             if (mp != std::wstring::npos) {
@@ -3380,7 +3765,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
             }
         }
     }
-    if (checkMode || g_testMode || g_transcribeMode || meetingTest || annotTest || uiTest) {
+    if (checkMode || g_testMode || g_transcribeMode || meetingTest || annotTest || uiTest || selfTest) {
         // Keep an inherited stdout (terminal / pipe / file). Only attach to the
         // parent console when we were launched with no valid std handle.
         HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -3389,6 +3774,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
             FILE* dummy = nullptr;
             freopen_s(&dummy, "CONOUT$", "w", stdout);
         }
+    }
+
+    if (selfTest) return RunSelfTest();
+
+    if (!g_transcribeMode && !checkMode && !uiTest && !meetingTest && !annotTest && !mcpMode && g_cfg.historyDays > 0) {
+        int dropped = PruneHistory(g_cfg.historyDays);
+        if (dropped) { char b[64]; _snprintf_s(b, sizeof(b), _TRUNCATE, "pruned %d old history lines", dropped); Log(b); }
     }
 
     if (mcpMode) {
@@ -3449,13 +3841,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         printf("hotkey vk=%d restore_clipboard=%d\n", g_cfg.hotkeyVk, (int)g_cfg.restoreClip);
         {
             std::wstring dll = g_cfg.exeDir + L"\\sherpa\\sherpa-onnx-c-api.dll";
-            std::wstring enc = g_cfg.neuralModelDir + L"\\tiny.en-encoder.int8.onnx";
-            auto exists = [](const std::wstring& p) {
-                return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
-            };
-            printf("engine=%s neural_dll=%d neural_model=%d (dir: %s)\n",
+            ModelFiles mf = FindModelFiles(g_cfg.neuralModelDir);
+            printf("engine=%s neural_dll=%d neural_model=%d kind=%s (dir: %s)\n",
                    g_cfg.neuralEngine ? "neural" : "sapi",
-                   exists(dll) ? 1 : 0, exists(enc) ? 1 : 0,
+                   FileExistsW(dll) ? 1 : 0, mf.ok ? 1 : 0,
+                   mf.transducer ? "transducer" : "whisper",
                    Narrow(g_cfg.neuralModelDir).c_str());
         }
         ReleaseSapi(); CoUninitialize();
@@ -3554,6 +3944,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     if (g_transcribeMode) {
         if (g_cfg.neuralEngine) {
             if (!EnsureNeural()) { printf("neural init FAILED - see lily.log\n"); return 2; }
+            if (g_segmentOutput) {
+                std::vector<Seg> segs;
+                NeuralSegmentsFromFile(g_transcribePath, segs);
+                if (segs.empty()) { printf("neural transcription produced no text (unsupported format or silence)\n"); return 3; }
+                for (auto& sg : segs) printf("[%s] %s\n", Narrow(FormatClock(sg.start)).c_str(), Narrow(sg.text).c_str());
+                fflush(stdout);
+                return 0;
+            }
             std::wstring text = NeuralTranscribeFile(g_transcribePath);
             if (text.empty()) {
                 printf("neural transcription produced no text (unsupported format or silence)\n");
@@ -3569,8 +3967,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         SetTimer(g_hwnd, IDT_TEST_END, 600000, nullptr); // safety bound; END_SR_STREAM quits sooner
         MSG m{};
         while (GetMessageW(&m, nullptr, 0, 0)) { TranslateMessage(&m); DispatchMessageW(&m); }
-        std::wstring text = TrimW(g_buffer);
-        if (!text.empty()) printf("%s\n", Narrow(text).c_str());
+        if (g_segmentOutput) {
+            for (auto& sg : g_sapiSegs) printf("[%s] %s\n", Narrow(FormatClock(sg.start)).c_str(), Narrow(sg.text).c_str());
+        } else {
+            std::wstring text = TrimW(g_buffer);
+            if (!text.empty()) printf("%s\n", Narrow(text).c_str());
+        }
         fflush(stdout);
         ReleaseSapi(); CoUninitialize();
         return 0;
