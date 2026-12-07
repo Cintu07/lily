@@ -440,6 +440,7 @@ static void DrawDetail(const RECT& card, const std::wstring& title, const std::w
             TextOp op{b.body, RECT{x, y, x + w, y + bh}, g_fBody, g_P.text, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX, true};
             // detail text is clipped to the body of the card
             op.r = RECT{x, y, x + w, y + bh};
+            op.cr = body;
             g_text.push_back(op);
         }
         y += bh + U(18);
@@ -479,7 +480,7 @@ static void DrawEmptyState(const RECT& area, int icon, const std::wstring& head,
 }
 
 static void DrawHistoryPage(int x0, int x1, int top, int bottom) {
-    int listW = U(320), gap = U(16);
+    int listW = std::min(U(320), (x1 - x0) * 38 / 100), gap = U(16);
     RECT searchR = RC(x0, top, x0 + listW, top + U(40));
     DrawField(searchR, GetFocus() == EditOf(IDC_ED_HIST));
     DrawIcon(UB, UW, UH, IC_SEARCH, (float)searchR.left + Uf(20), (float)(searchR.top + searchR.bottom) / 2, Uf(16), Col(g_P.muted));
@@ -525,7 +526,7 @@ static void DrawMeetingsRecordings(int x0, int x1, int top, int bottom) {
                        g_meetingRec ? L"Stop recording" : L"Start recording", []() { if (g_meetingRec) StopMeeting(); else StartMeeting(); }, 7100);
         return;
     }
-    int listW = U(300), gap = U(16);
+    int listW = std::min(U(300), (x1 - x0) * 38 / 100), gap = U(16);
     RECT pane = RC(x0, top, x0 + listW, bottom);
     RECT detail = RC(x0 + listW + gap, top, x1, bottom);
     ListPane(pane, (int)g_meets.size(), U(66), g_meetScroll, 3000, [](int i) { g_meetSel = i; g_detailScroll = 0; }, [&](int i, const RECT& ir, bool hot) {

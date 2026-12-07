@@ -267,7 +267,9 @@ static std::vector<std::wstring> Opts(std::initializer_list<const wchar_t*> l) {
 }
 
 // rebinding: the next key the hook sees goes to the shortcut being edited
+static ULONGLONG g_capStarted = 0;
 static void BeginCapture(int target) {
+    g_capStarted = GetTickCount64();
     g_capTarget = target;
     g_capture = target;
     if (g_mainWnd) SetFocus(g_mainWnd);
