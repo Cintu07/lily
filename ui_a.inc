@@ -379,11 +379,12 @@ static void DrawIcon(uint32_t* buf, int w, int h, int id, float cx, float cy, fl
 // ---- text is collected while the shapes are drawn, then painted on top in one pass --------------
 struct TextOp { std::wstring s; RECT r; HFONT f; COLORREF c; UINT flags; bool clip; RECT cr; };
 static std::vector<TextOp> g_text;
+static bool g_skipText = false; // rows scrolled out of view still lay out and register hits, but make no text
 static bool g_txNoClip = false; // header and sidebar text sits outside the scrolling viewport
 static RECT g_txClip{0, 0, 0, 0}; // when set, text made while it is set is clipped to this rectangle as well
 static void Tx(const std::wstring& s, int x, int y, int w, int h, HFONT f, COLORREF c,
                UINT flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, bool clip = true) {
-    if (s.empty()) return;
+    if (s.empty() || g_skipText) return;
     g_text.push_back({s, RECT{x, y, x + w, y + h}, f, c, flags | DT_NOPREFIX, clip && !g_txNoClip, g_txClip});
 }
 static int TextW(HDC dc, const std::wstring& s, HFONT f) {

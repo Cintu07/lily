@@ -169,6 +169,8 @@ static void RowsOutput() {
     Buttons(IC_LIST, L"Replacements", g_replCount ? std::to_wstring(g_replCount) + (g_replCount == 1 ? L" rule" : L" rules") + L" in replacements.txt, one \u201Cfrom => to\u201D per line."
                                                   : L"No rules yet. Write \u201Cfrom => to\u201D, one per line.",
             {Btn{L"Open file", []() { OpenFileIn(g_cfg.replacementsPath, true); }, 0, IC_EXTERNAL}});
+    Buttons(IC_FOLDER, L"Per app rules", L"A file named replacements-<app>.exe.txt applies only while that app has focus, such as replacements-chrome.exe.txt.",
+            {Btn{L"Open folder", []() { OpenFileIn(g_cfg.exeDir, false); }, 0, IC_EXTERNAL}});
     Toggle(IC_SPARK, L"Spoken punctuation", L"Say \u201Cperiod\u201D, \u201Ccomma\u201D or \u201Cnew line\u201D and lily writes it.", &g_cfg.spokenPunct);
     Toggle(IC_X, L"Remove filler words", L"Drops um, uh and er.", &g_cfg.removeFillers);
     Toggle(IC_REFRESH, L"Fix repeats and self-corrections", L"\u201CThree, no wait, four\u201D becomes \u201Cfour\u201D. \u201CScratch that\u201D drops the last clause.", &g_cfg.fixCorrections);
@@ -562,9 +564,9 @@ static void DrawMeetingsRecordings(int x0, int x1, int top, int bottom) {
     btns.push_back(Btn{L"Delete", [sel]() { DeleteMeeting(sel); }, 2, IC_TRASH});
     btns.push_back(Btn{L"Open", [path]() { OpenFileIn(path, false); }, 0, IC_EXTERNAL});
     if (!g_cfg.summaryCmd.empty())
-        btns.push_back(Btn{sum.empty() ? L"Summarize" : L"Summarize again", [path]() { ShowToast(L"Summarizing\u2026 this can take a minute"); StartSummary(path); }, 1, IC_SPARK});
+        btns.push_back(Btn{sum.empty() ? L"Summarize" : L"Summarize again", [path]() { ShowToast(L"Summarizing\u2026 this can take a minute"); StartSummary(path); }, 0, IC_SPARK});
     else
-        btns.push_back(Btn{L"Copy prompt", [trCopy]() { WriteClipboardText(SummaryPrompt(trCopy)); ShowToast(L"Prompt copied. Paste it into any assistant."); }, 1, IC_COPY});
+        btns.push_back(Btn{L"Copy prompt", [trCopy]() { WriteClipboardText(SummaryPrompt(trCopy)); ShowToast(L"Prompt copied. Paste it into any assistant."); }, 0, IC_COPY});
     DrawDetail(detail, m.title, meta, blocks, btns, 3900);
 }
 
@@ -635,7 +637,7 @@ static void DrawLabsPage(int x0, int x1, int top, int bottom) {
         float& a = g_anim[key];
         float tgt = *l.flag ? 1.0f : 0.0f;
         a += (tgt - a) * 0.4f;
-        if (fabsf(a - tgt) < 0.02f) a = tgt;
+        if (fabsf(a - tgt) < 0.02f || g_reduceMotion) a = tgt;
         DrawToggle(r.right - U(20), r.top + U(38), a, hot, key);
         Tx(l.title, r.left + U(72), r.top + U(18), r.right - r.left - U(72) - U(84), U(24), g_fRow, g_P.textHi);
         Tx(l.cat, r.left + U(72), r.top + U(42), U(160), U(18), g_fCap, g_P.muted);

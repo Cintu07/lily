@@ -198,11 +198,17 @@ static void DrawHeader(int x0, int x1) {
         DrawIcon(UB, UW, UH, IC_CHEV_DOWN, (float)br.right - Uf(22), (float)(br.top + br.bottom) / 2, Uf(16), Col(g_P.muted));
         subRight = br.left;
     } else if (p == PG_MEETINGS) {
-        std::wstring act = g_meetingRec ? L"Stop recording" : L"Start recording";
-        int w = ButtonW(act, IC_MIC) + U(4);
-        RECT br = RC(right - w, U(30), right, U(30) + U(40));
-        DrawButton(br, act, g_meetingRec ? 2 : 1, 4200, []() { if (g_meetingRec) StopMeeting(); else StartMeeting(); }, IC_MIC, true);
-        subRight = DrawSegments(br.left - U(14), U(32), {L"Recordings", L"Settings"}, g_tab[PG_MEETINGS], 4210, [](int i) { g_tab[PG_MEETINGS] = i; g_scroll[PG_MEETINGS] = 0; });
+        // the empty state already has a start button in the middle, so the header one waits until there is something to look at
+        bool showStart = !g_meets.empty() || g_meetingRec || g_tab[PG_MEETINGS] == 1;
+        int segRight = right;
+        if (showStart) {
+            std::wstring act = g_meetingRec ? L"Stop recording" : L"Start recording";
+            int w = ButtonW(act, IC_MIC) + U(4);
+            RECT br = RC(right - w, U(30), right, U(30) + U(40));
+            DrawButton(br, act, g_meetingRec ? 2 : 1, 4200, []() { if (g_meetingRec) StopMeeting(); else StartMeeting(); }, IC_MIC, true);
+            segRight = br.left - U(14);
+        }
+        subRight = DrawSegments(segRight, U(32), {L"Recordings", L"Settings"}, g_tab[PG_MEETINGS], 4210, [](int i) { g_tab[PG_MEETINGS] = i; g_scroll[PG_MEETINGS] = 0; });
     } else if (p == PG_LABS) {
         int n = 0;
         for (auto& l : g_labs) if (*l.flag) n++;
@@ -455,8 +461,19 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return (LRESULT)(g_fieldBrush ? g_fieldBrush : GetStockObject(WHITE_BRUSH));
     }
     switch (msg) {
+    case WM_SETTINGCHANGE: {
+        BOOL anim = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
+        g_reduceMotion = !anim;
+        return 0;
+    }
     case WM_CREATE: {
         g_mainWnd = hwnd;
+        {
+            BOOL anim = TRUE;
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
+            g_reduceMotion = !anim;
+        }
         ApplyDpi(WindowDpi(hwnd));
         for (UINT id = IDC_ED_HIST; id < IDC_ED_COUNT; id++) {
             HWND e = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd, (HMENU)(uintptr_t)id, g_hInst, nullptr);
@@ -582,6 +599,7 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RECT cr{};
                 GetClientRect(hwnd, &cr);
                 if (g_petals.empty()) InitPetals(cr.right, cr.bottom);
+                if (g_reduceMotion && !g_pop.open && !g_toast.live && !g_capTarget && !g_offscreenUi && tick % 4) return 0; // nothing moves, so only redraw for the pointer
                 ULONGLONG nowMs = GetTickCount64();
                 float dt = lastStep ? std::min(6.0f, (float)(nowMs - lastStep) / 40.0f) : 1.0f;
                 lastStep = nowMs;
@@ -591,7 +609,7 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 lastPt = pt;
                 // a still pointer and no popup: half the frames are enough for slow falling petals
                 if (still > 40 && !g_pop.open && !g_toast.live && !g_capTarget && !g_offscreenUi && tick % 2) return 0;
-                StepPetals(cr.right, cr.bottom, dt);
+                if (!g_reduceMotion) StepPetals(cr.right, cr.bottom, dt);
                 ScreenToClient(hwnd, &pt);
                 if (!g_pinMouse) {
                     g_mouse = pt;

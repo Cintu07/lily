@@ -35,7 +35,7 @@ the look is a sakura theme, light pink by default. the page is a soft pink gradi
 
 colours keep one job each, which makes a screen easy to read at a glance. pink is the main action, green is success, gold is work in progress, red is a problem or a recording, and purple is a meeting. hover is instant, controls show a hand cursor, and destructive buttons are red. deleting a dictation or a meeting shows an undo for a few seconds instead of asking first.
 
-petals only move while the window is in front, and half as often when the pointer is still. a frame takes about 8 ms. an idle window costs nothing.
+petals only move while the window is in front, and half as often when the pointer is still. if windows is set to show no animations, they hold still and the switches snap. a frame takes about 8 ms. an idle window costs nothing.
 
 ## shortcuts and the microphone
 
@@ -66,7 +66,7 @@ self corrections are a heuristic, so check them in the try box before you rely o
 
 numbers, emails and links are written the way you would type them. "twenty five percent" becomes `25%`, "three point one four" becomes `3.14`, "twenty twenty six" becomes `2026`, "john dot smith at gmail dot com" becomes `john.smith@gmail.com`, and "github dot com slash lily" becomes `github.com/lily`. single digits stay as words. "one of the five dogs" is left alone.
 
-word fixes live in text files next to the exe, one rule per line in the form `from => to`. `replacements-chrome.exe.txt` applies only while chrome has focus.
+word fixes live in text files next to the exe, one rule per line in the form `from => to`. `replacements-chrome.exe.txt` applies only while chrome has focus, and the output page has a button that opens the folder.
 
 the script step runs a command that reads the text on stdin and writes the replacement on stdout. `%IN%` and `%OUT%` name temp files if you would rather work with files. dictate without processing skips every step.
 
@@ -174,7 +174,7 @@ lily.exe --ui-test
 ```
 the first runs the text steps, the key state machines, history lines, meeting files, search and parsers against fixed inputs, 65 checks, with no window and no audio device. the second opens the real settings window far outside every monitor and drives it with synthetic clicks, typed text and key presses, 33 checks, and times one frame. it writes to a scratch ini and never touches yours.
 
-`test-uia.ps1` starts the window with `--ui-hold`, which keeps it alive far outside every monitor, and reads it through the ui automation client built into windows. it selects tabs, toggles a switch, opens a dropdown and reads history entries, 22 checks. `test-mcp.ps1` starts the mcp server on a made up meeting in a scratch folder, asks it for chapters, saves a summary through `set_summary`, and checks the file.
+`test-uia.ps1` starts the window with `--ui-hold`, which keeps it alive far outside every monitor, and reads it through the ui automation client built into windows. it selects tabs, toggles a switch, opens a dropdown and reads history entries, 24 checks. `test-mcp.ps1` starts the mcp server on a made up meeting in a scratch folder, asks it for chapters, saves a summary through `set_summary`, and checks the file.
 
 ```
 lily.exe --render-pill bar.bmp

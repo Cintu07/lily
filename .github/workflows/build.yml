@@ -30,7 +30,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ui-test failed ($LASTEXITCODE)" }
       - name: UI Automation test
         shell: pwsh
-        continue-on-error: true
         run: .\test-uia.ps1
       - name: MCP test
         shell: pwsh

@@ -4212,6 +4212,19 @@ static int RenderUiPages(const std::wstring& dir) {
     SwitchPage(PG_ENGINES); shot(L"engines");
     SwitchPage(PG_LABS); g_cfg.labEnter = true; shot(L"labs"); g_cfg.labEnter = false;
     SwitchPage(PG_WELCOME); shot(L"welcome");
+    {   // what a new user sees before anything has been recorded
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, g_cfg.historyPath.c_str(), L"wb") == 0 && f) fclose(f);
+        SwitchPage(PG_HISTORY);
+        shot(L"history-empty");
+        std::wstring emptyDir = g_cfg.cacheDir + L"\\render-empty";
+        EnsureDir(emptyDir);
+        g_cfg.meetingsDir = emptyDir;
+        g_tab[PG_MEETINGS] = 0;
+        SwitchPage(PG_MEETINGS);
+        shot(L"meetings-empty");
+        RemoveDirectoryW(emptyDir.c_str());
+    }
     ReleaseDC(nullptr, scr);
     DeleteFileW(g_cfg.historyPath.c_str());
     DestroyWindow(g_mainWnd);

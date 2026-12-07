@@ -15,6 +15,7 @@ static std::wstring g_tryResult;
 static bool g_tryDirty = true;
 static POINT g_mouse = {-1, -1};
 static bool g_pinMouse = false; // the render mode pins the pointer to show a hover state
+static bool g_reduceMotion = false; // windows is set to show no animations: petals hold still and switches snap
 static void PlaceEdit(UINT id, int x, int y, int w, int h);
 static void SwitchPage(int page);
 static HWND g_ed[IDC_ED_COUNT - IDC_ED_HIST];
@@ -406,6 +407,7 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
             RECT rr = RC(x0, ry, x1, ry + rh);
             int key = 1000 + (int)(k % 400) * 8;
             {
+                g_skipText = !(ry + rh > g_viewTop && ry < g_viewBot);
                 int midY = ry + rh / 2;
                 int textLeft = x0 + U(56);
                 bool interactive = q.kind == RK_TOGGLE || q.kind == RK_CHOICE || q.kind == RK_KEYCAP;
@@ -440,7 +442,7 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
                         float& a = g_anim[key];
                         float tgt = on ? 1.0f : 0.0f;
                         a += (tgt - a) * 0.4f;
-                        if (fabsf(a - tgt) < 0.02f) a = tgt;
+                        if (fabsf(a - tgt) < 0.02f || g_reduceMotion) a = tgt;
                         DrawToggle(rx, midY, a, hot, key);
                         rightEdge = rx - U(44);
                     } else if (q.kind == RK_CHOICE) {
@@ -523,11 +525,13 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
             }
             ry += rh;
         }
+        g_skipText = false;
         y = cy1 + U(12);
         firstBlock = false;
         i = j;
         keyIdx++;
     }
+    g_skipText = false;
     return y - top;
 }
 
