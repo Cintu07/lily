@@ -4160,10 +4160,10 @@ static int RenderUiPages(const std::wstring& dir) {
     HDC scr = GetDC(nullptr);
     PumpFor(1500); // the compositor lags behind a window that was only just shown
     auto shot = [&](const wchar_t* name) {
-        PumpFor(500);
-        for (int pass = 0; pass < 2; pass++) {
-            RedrawWindow(g_mainWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_ERASE);
-            PumpFor(300);
+        PumpFor(900); // the compositor needs a moment to catch up with child windows that were just shown or hidden
+        for (int pass = 0; pass < 3; pass++) {
+            RedrawWindow(g_mainWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_ERASE | RDW_FRAME);
+            PumpFor(400);
         }
         HDC mem = CreateCompatibleDC(scr);
         HBITMAP bmp = CreateCompatibleBitmap(scr, w, h);

@@ -25,7 +25,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "selftest failed ($LASTEXITCODE)" }
       - name: UI test
         shell: pwsh
-        continue-on-error: true
         run: |
           .\lily.exe --ui-test | Tee-Object -FilePath uitest.txt
           if ($LASTEXITCODE -ne 0) { throw "ui-test failed ($LASTEXITCODE)" }

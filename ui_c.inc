@@ -57,6 +57,8 @@ static void SetLanguageFromIndex(int i) {
     g_cfg.language = kLangOpts[i].code;
     std::string primary = g_cfg.language.substr(0, 2);
     if (!primary.empty() && primary != g_cfg.neuralLanguage) { g_cfg.neuralLanguage = primary; ResetNeural(); }
+    // sapi picks its recognizer when it starts, so a new language means starting it again
+    if (g_rec && !g_headless && !g_listening && !g_finishing) { ReleaseSapi(); InitSapi(); }
 }
 static std::vector<std::wstring> SpeechOptions() {
     std::vector<std::wstring> v{L"SAPI, built in to Windows"};
