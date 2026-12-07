@@ -13,11 +13,21 @@ you need windows 10 or 11, a microphone set as the default device, and a speech 
 3. hold `F9`, speak, and let go. the text is pasted at the cursor.
 4. press `Esc` while holding `F9` to throw it away.
 
-while you talk, a small capsule drops in at the top of the screen. it is a dot matrix wave that follows your voice, rose when you speak softly and petal white when you are loud, with the loudest part in the middle and older sound spreading outward. a few tiny petals drift through the dots. a gold sweep runs across it while the text is worked out. when the paste lands, a blossom opens in the middle. a vermilion cross, with a short shake, means lily heard nothing. clicks pass through the bar. meetings turn the dots wisteria purple. the settings page can move the bar to the bottom. the preview button on the dictate page plays the whole sequence without a mic.
+while you talk, a soft capsule slips in at the top of the screen. a blossom sits on the left and opens a little wider when you speak up. three silk ribbons flow across the rest of it and swell with your voice, with the loudest sound in the middle and older sound spreading outward. a few petals ride the ribbons. gold ribbons and a spinning blossom mean the text is being worked out. when the paste lands the badge turns leaf green with a tick and a small puff of petals flies off. a vermilion cross, with a short shake, means lily heard nothing. meetings turn the ribbons wisteria purple. clicks pass through the bar. the settings page can move it to the bottom, and the preview button on the dictate page plays the whole sequence without a mic.
+
+![the bar in all of its states](docs/bar.png)
 
 ## look
 
-the interface is a sakura theme with a night version and a day version. night is plum-black. day is blush cream. both carry the same pink. petals fall slowly behind the content, and a cherry branch grows out of the bottom corner of the sidebar, with a handful of open blossoms and a few buds that have not opened yet, so the first screen already says spring. surfaces are steps of one pink-leaning hue. the accent is blossom pink. its complement on the colour wheel is leaf green, which is why green means success and nothing else. gold means work in progress. vermilion means a problem. wisteria means a meeting. a screen has one pink button at most. hover is instant, and the sidebar and the buttons show a hand cursor. `theme` in `lily.ini` is `auto`, `dark`, or `light`, and the settings page has a picker. `auto` follows the windows app mode. petals are cheap. they cost a timer tick and a back buffer, and they stop painting when the window is minimized.
+the interface is a sakura theme, light pink by default. the page is a soft pink gradient with out of focus lights, a cherry branch loaded with blossoms comes in from the top right, and a smaller one climbs out of the sidebar corner. petals blow across the window on a light breeze. the big ones are blurred, the way a foreground petal is in an anime sky. everything is drawn with smooth edges.
+
+![the settings window, day sakura](docs/ui-light.png)
+
+the night version swaps the pinks for plum-black and keeps the same branch and petals.
+
+![the settings window, night sakura](docs/ui-night.png)
+
+colours keep one job each. pink is the main action, leaf green is success, gold is work in progress, vermilion is a problem and wisteria is a meeting. a screen has one filled pink button at most. hover is instant, and the sidebar and the buttons show a hand cursor. `theme` in `lily.ini` is `light`, `dark` or `auto`, and the settings page has a picker. `auto` follows the windows app mode. petals cost a timer tick and a back buffer, and they stop painting when the window is minimized.
 
 `Ctrl+Alt+V` pastes the last dictation again. `Ctrl+Alt+M` starts or stops a meeting. `Ctrl+Alt+A` opens annotate. the tray menu has the same actions, plus a switch for tap to talk, where one press starts and the next press stops.
 
@@ -150,7 +160,7 @@ starts the mcp server described below.
 | `spoken_punctuation` | `1` | turn the words period, comma, question mark, and new line into the real things. |
 | `remove_fillers` | `1` | drop standalone um and uh. |
 | `smart_capitalize` | `1` | capitalize sentence starts and the word i. |
-| `theme` | `auto` | `auto`, `dark` (night sakura), or `light` (day sakura). |
+| `theme` | `light` | `light` (day sakura), `dark` (night sakura), or `auto` to follow windows. |
 | `pill_position` | `top` | `top` or `bottom`. where the capsule appears. |
 | `start_with_windows` | `0` | add lily to the per user run key. the settings page writes it. |
 | `history_days` | `0` | drop history lines older than this many days on start. 0 keeps everything. |
