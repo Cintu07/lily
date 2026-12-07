@@ -1526,6 +1526,7 @@ static std::wstring NeuralTranscribeWav(const std::wstring& path) {
     return NeuralTranscribeSamples(samples);
 }
 // ffmpeg decode + wav writer + self-transcription ------------------------------
+static bool FileHasPath(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 static bool FileExistsW(const std::wstring& p) {
     return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
@@ -4418,6 +4419,51 @@ static int RunSelfTest() {
         g_cfg.speakerNames = false;
         check("speaker names can be left out", BuildMeetingMarkdown(L"x", L"[00:05] hi there", L"").find(L"you:") == std::wstring::npos);
         g_cfg.speakerNames = true;
+    }
+    // sound cues, device and terminal detection, retention
+    {
+        std::string savedMode = g_cfg.soundMode;
+        int savedVol = g_cfg.soundVolume;
+        g_cfg.soundMode = "chime"; g_cfg.soundVolume = 50; g_cueSig.clear();
+        BuildCues();
+        bool wavOk = true;
+        for (int k = 0; k < 3; k++) wavOk = wavOk && g_cue[k].size() > 400 && memcmp(g_cue[k].data(), "RIFF", 4) == 0 && memcmp(g_cue[k].data() + 8, "WAVE", 4) == 0;
+        check("chime cues are valid wav data", wavOk);
+        size_t chimeStart = g_cue[0].size();
+        g_cfg.soundMode = "click"; g_cueSig.clear();
+        BuildCues();
+        check("click cues are shorter than chimes", g_cue[0].size() < chimeStart);
+        int16_t peak = 0;
+        for (size_t i = 44; i + 1 < g_cue[0].size(); i += 2) { int16_t s; memcpy(&s, &g_cue[0][i], 2); peak = std::max<int16_t>(peak, (int16_t)abs(s)); }
+        check("cues never go past half scale", peak > 0 && peak <= 16384, std::to_string(peak));
+        g_cfg.soundMode = savedMode; g_cfg.soundVolume = savedVol; g_cueSig.clear();
+        check("headsets are recognised by name", IsBluetoothName(L"Headset (Galaxy Buds2 Hands-Free AG Audio)") && IsBluetoothName(L"AirPods Pro") &&
+                                                  !IsBluetoothName(L"Microphone Array (Realtek(R) Audio)"));
+        check("terminals are recognised by exe", IsTerminalExe(L"windowsterminal.exe") && IsTerminalExe(L"pwsh.exe") && !IsTerminalExe(L"chrome.exe"));
+        // retention: one file older than the window is deleted, a fresh one and a stranger stay
+        std::wstring dir = g_cfg.cacheDir + L"\\selftest-prune";
+        EnsureDir(dir);
+        auto touch = [&](const wchar_t* n) { FILE* f = nullptr; if (_wfopen_s(&f, (dir + L"\\" + n).c_str(), L"wb") == 0 && f) { fputs("x", f); fclose(f); } };
+        touch(L"meeting-old.md"); touch(L"meeting-new.md"); touch(L"notes-old.txt");
+        FILETIME ft{};
+        SYSTEMTIME st{};
+        GetSystemTime(&st);
+        SystemTimeToFileTime(&st, &ft);
+        ULARGE_INTEGER u;
+        u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+        u.QuadPart -= 100ULL * 86400ULL * 10000000ULL;
+        FILETIME old{};
+        old.dwLowDateTime = u.LowPart; old.dwHighDateTime = u.HighPart;
+        for (const wchar_t* n : {L"meeting-old.md", L"notes-old.txt"}) {
+            HANDLE h = CreateFileW((dir + L"\\" + n).c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h != INVALID_HANDLE_VALUE) { SetFileTime(h, nullptr, nullptr, &old); CloseHandle(h); }
+        }
+        int removed = PruneFiles(dir, L"meeting-*", 30);
+        check("retention deletes only old matching files", removed == 1 && !FileHasPath(dir + L"\\meeting-old.md") && FileHasPath(dir + L"\\meeting-new.md") &&
+                                                           FileHasPath(dir + L"\\notes-old.txt"));
+        check("a zero day window keeps everything", PruneFiles(dir, L"meeting-*", 0) == 0);
+        for (const wchar_t* n : {L"meeting-new.md", L"notes-old.txt"}) DeleteFileW((dir + L"\\" + n).c_str());
+        RemoveDirectoryW(dir.c_str());
     }
     printf("\n%d of %d passed\n", total - failed, total);
     return failed ? 1 : 0;

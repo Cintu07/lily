@@ -172,7 +172,7 @@ records mic and system audio for 60 seconds and writes the meeting file. it is t
 lily.exe --selftest
 lily.exe --ui-test
 ```
-the first runs the text steps, the key state machines, history lines, meeting files, search and parsers against fixed inputs, 65 checks, with no window and no audio device. the second opens the real settings window far outside every monitor and drives it with synthetic clicks, typed text and key presses, 33 checks, and times one frame. it writes to a scratch ini and never touches yours.
+the first runs the text steps, the key state machines, history lines, meeting files, search and parsers against fixed inputs, 72 checks, with no window and no audio device. the second opens the real settings window far outside every monitor and drives it with synthetic clicks, typed text and key presses, 33 checks, and times one frame. it writes to a scratch ini and never touches yours.
 
 `test-uia.ps1` starts the window with `--ui-hold`, which keeps it alive far outside every monitor, and reads it through the ui automation client built into windows. it selects tabs, toggles a switch, opens a dropdown and reads history entries, 24 checks. `test-mcp.ps1` starts the mcp server on a made up meeting in a scratch folder, asks it for chapters, saves a summary through `set_summary`, and checks the file.
 

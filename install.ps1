@@ -42,4 +42,4 @@ $icon = Join-Path $target 'lily.ico'
 if (Test-Path $icon) { $lnk.IconLocation = $icon }
 $lnk.Save()
 Write-Host "installed to $target"
-Write-Host 'start it from the Start menu. turn on start at sign in from the settings page.'
+Write-Host 'start it from the Start menu. turn on launch at login in the general page.'
