@@ -10,8 +10,8 @@ history.txt
 lily.log
 lily-token.txt
 api-token.txt
-lily_step_in.txt
-lily_step_out.txt
+lily_*_in.txt
+lily_*_out.txt
 cache/
 meetings/
 annotations/
