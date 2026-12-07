@@ -1,0 +1,24 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Fetch sherpa-onnx header and runtime
+        shell: pwsh
+        run: .\fetch-neural.ps1 -RuntimeOnly
+      - name: Build Lily
+        shell: pwsh
+        run: .\build.ps1
+      - name: Smoke check
+        shell: pwsh
+        continue-on-error: true
+        run: .\lily.exe --check
