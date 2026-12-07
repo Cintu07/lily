@@ -48,6 +48,7 @@ enum : UINT_PTR {
     IDT_OVERLAY  = 1003, // recording-dot blink
     IDT_TEST_END = 1004,
     IDT_OVERLAY_HIDE = 1005,
+    IDT_PREVIEW1 = 1010, IDT_PREVIEW2 = 1011, IDT_PREVIEW3 = 1012,
     IDT_DEMO1 = 1006, IDT_DEMO2 = 1007, IDT_DEMO3 = 1008, IDT_DEMO4 = 1009,
 };
 enum MenuId : UINT {
@@ -83,10 +84,15 @@ static bool g_blinkOn   = true;
 static std::wstring g_buffer;     // finalized phrases for current utterance
 static std::wstring g_liveText;   // current hypothesis, shown on overlay
 static std::wstring g_overlayText; // when set, replaces the Listening title (meetings)
-static int g_overlayState = 0; // 0 hidden, 1 listening, 2 done, 3 heard nothing
-static DWORD g_overlayStart = 0;
+static int g_overlayState = 0; // 0 hidden, 1 listening, 2 done, 3 heard nothing, 4 working
+static DWORD g_overlayStart = 0, g_stateStart = 0;
 static int g_overlayBaseX = 0, g_overlayBaseY = 0;
+static bool g_previewing = false; // the preview button feeds the bar a made up voice
+static float g_level = 0;            // smoothed mic level, 0 to 1
+static float g_levelHist[24] = {};   // newest first, drawn outward from the middle of the bar
+static const int kPillW = 184, kPillH = 44;
 static bool g_headless = false; // test modes: never show windows on the user's desktop
+static bool g_offscreenUi = false; // --render-ui: the settings window lives at -24000,-24000
 static bool g_trayAdded = false;
 
 struct Config {
@@ -107,6 +113,7 @@ struct Config {
     std::string language; // empty/auto = system default recognizer; e.g. en-US, es-ES, de-DE
     std::string grammar = "basic"; // raw | basic | polished transcript cleanup
     std::string neuralModel = "sherpa-whisper-tiny.en"; // folder name inside the models folder
+    std::string pillPosition = "top"; // top | bottom
     bool startWithWindows = false;
     int  historyDays = 0; // 0 keeps everything, otherwise prune older entries on start
     int  neuralThreads = 2;
@@ -498,6 +505,7 @@ static void LoadConfig() {
         else if (key == "engine")            g_cfg.neuralEngine = (val == "neural");
         else if (key == "neural_model_dir")  g_cfg.neuralModelDir = Wide(val);
         else if (key == "neural_model")      { g_cfg.neuralModel = val; g_cfg.neuralModelDir = g_cfg.exeDir + L"\\models\\" + Wide(val); }
+        else if (key == "pill_position")     g_cfg.pillPosition = (val == "bottom") ? "bottom" : "top";
         else if (key == "start_with_windows") g_cfg.startWithWindows = (val == "1");
         else if (key == "history_days")      g_cfg.historyDays = atoi(val.c_str());
         else if (key == "neural_threads")    g_cfg.neuralThreads = atoi(val.c_str());
@@ -601,128 +609,167 @@ static void PasteText(const std::wstring& text) {
         SetTimer(g_hwnd, IDT_RESTORE, 600, nullptr);
 }
 
-// overlay pill ----------------------------------------------------------------
+// overlay pill: a dot matrix capsule with a live level wave ---------------------------
+// drawn per pixel into a 32 bit surface so the capsule edge and the dots are smooth,
+// then handed to UpdateLayeredWindow, which also gives the fade for free.
+static HDC g_pillDc = nullptr;
+static HBITMAP g_pillBmp = nullptr;
+static uint32_t* g_pillBits = nullptr;
+static void EnsurePillSurface() {
+    if (g_pillDc) return;
+    HDC scr = GetDC(nullptr);
+    g_pillDc = CreateCompatibleDC(scr);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = kPillW;
+    bi.bmiHeader.biHeight = -kPillH;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    g_pillBmp = CreateDIBSection(scr, &bi, DIB_RGB_COLORS, (void**)&g_pillBits, nullptr, 0);
+    SelectObject(g_pillDc, g_pillBmp);
+    ReleaseDC(nullptr, scr);
+}
+static void SetOverlayState(int s) {
+    g_overlayState = s;
+    g_stateStart = GetTickCount();
+}
+// glyphs for the done and error states, drawn with the same dots as the wave
+static const char* kCheckGlyph[7] = {
+    ".........", "........#", ".......#.", "#.....#..", ".#...#...", "..#.#....", "...#.....",
+};
+static const char* kCrossGlyph[7] = {
+    "#.....#", ".#...#.", "..#.#..", "...#...", "..#.#..", ".#...#.", "#.....#",
+};
+// paints one frame into g_pillBits. state: 1 listening, 2 done, 3 nothing heard, 4 working
+static void PaintPillFrame(int state, DWORD now, bool meeting) {
+    EnsurePillSurface();
+    const int COLS = 34, ROWS = 7, PITCH = 4;
+    const float startX = (kPillW - COLS * PITCH) / 2.0f, startY = (kPillH - ROWS * PITCH) / 2.0f;
+    struct C3 { float r, g, b; };
+    C3 dots[ROWS][COLS];
+    const C3 unlit{24, 26, 29};
+    C3 lit = meeting ? C3{255, 128, 128} : C3{238, 240, 242};
+    if (state == 2) lit = C3{74, 222, 128};
+    if (state == 3) lit = C3{248, 113, 113};
+    double elapsed = (double)(now - g_stateStart);
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++) {
+            float dist = fabsf(c - (COLS - 1) / 2.0f), half = COLS / 2.0f;
+            float taper = 1.0f - (dist / half) * (dist / half) * 0.7f;
+            float b = 0;
+            if (state == 1) {
+                int hi = std::min(23, (int)(dist * 24.0f / half));
+                float shimmer = 0.5f + 0.5f * (float)sin(now * 0.012 + c * 1.9);
+                float amp = g_levelHist[hi] * taper * (0.75f + 0.25f * shimmer) + 0.05f;
+                float litHalf = amp * 3.5f;
+                float dr = fabsf((float)r - 3.0f);
+                b = std::max(0.0f, std::min(1.0f, litHalf - dr + 0.5f));
+                if (r == 3) b = std::max(b, 0.30f * taper + 0.1f);
+                b *= 0.45f + 0.55f * taper;
+            } else if (state == 4) {
+                float pos = (float)(fmod(now / 18.0, COLS + 12) - 6);
+                float d = (c - pos) / 3.2f;
+                float sweep = expf(-d * d);
+                float dr = fabsf((float)r - 3.0f);
+                b = sweep * std::max(0.0f, 1.0f - dr * 0.45f);
+                if (r == 3) b = std::max(b, 0.22f);
+            } else if (state == 2 || state == 3) {
+                const char* const* glyph = state == 2 ? kCheckGlyph : kCrossGlyph;
+                int gw = state == 2 ? 9 : 7;
+                int gx = c - (COLS - gw) / 2;
+                if (gx >= 0 && gx < gw && glyph[r][gx] == '#') {
+                    // reveal left to right over about 220 ms
+                    double reveal = (elapsed / 220.0) * gw;
+                    b = gx <= reveal ? 1.0f : 0.0f;
+                } else if (r == 3) b = 0.12f * taper;
+            }
+            C3 col;
+            col.r = unlit.r + (lit.r - unlit.r) * b;
+            col.g = unlit.g + (lit.g - unlit.g) * b;
+            col.b = unlit.b + (lit.b - unlit.b) * b;
+            dots[r][c] = col;
+        }
+    const float R = kPillH / 2.0f;
+    for (int y = 0; y < kPillH; y++)
+        for (int x = 0; x < kPillW; x++) {
+            // capsule coverage from the distance to the centre segment
+            float px = x + 0.5f, py = y + 0.5f;
+            float qx = std::min(std::max(px, R), kPillW - R);
+            float sd = sqrtf((px - qx) * (px - qx) + (py - R) * (py - R)) - R;
+            float cov = std::max(0.0f, std::min(1.0f, 0.5f - sd));
+            C3 base{15, 16, 18};
+            // thin lighter ring on the edge, fading inward
+            float ring = std::max(0.0f, std::min(1.0f, (sd + 1.6f) / 1.6f));
+            base.r += 34 * ring; base.g += 36 * ring; base.b += 40 * ring;
+            // soft top highlight
+            float hl = std::max(0.0f, 1.0f - py / 14.0f) * 5.0f;
+            base.r += hl; base.g += hl; base.b += hl;
+            // dot under this pixel
+            int ix = (int)floorf((px - startX) / PITCH), iy = (int)floorf((py - startY) / PITCH);
+            if (ix >= 0 && ix < COLS && iy >= 0 && iy < ROWS) {
+                float cx = startX + ix * PITCH + PITCH / 2.0f, cy = startY + iy * PITCH + PITCH / 2.0f;
+                float d = sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy));
+                float a = std::max(0.0f, std::min(1.0f, 1.55f + 0.5f - d));
+                const C3& dc = dots[iy][ix];
+                base.r += (dc.r - base.r) * a; base.g += (dc.g - base.g) * a; base.b += (dc.b - base.b) * a;
+            }
+            uint32_t A = (uint32_t)(cov * 255.0f + 0.5f);
+            uint32_t Rr = (uint32_t)(std::min(255.0f, base.r) * cov + 0.5f);
+            uint32_t Gg = (uint32_t)(std::min(255.0f, base.g) * cov + 0.5f);
+            uint32_t Bb = (uint32_t)(std::min(255.0f, base.b) * cov + 0.5f);
+            g_pillBits[y * kPillW + x] = (A << 24) | (Rr << 16) | (Gg << 8) | Bb;
+        }
+}
+static void PresentPill(int x, int y, BYTE alpha) {
+    if (!g_overlay || !g_pillDc) return;
+    POINT pt{x, y}, src{0, 0};
+    SIZE sz{kPillW, kPillH};
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
+    UpdateLayeredWindow(g_overlay, nullptr, &pt, &sz, g_pillDc, &src, 0, &bf, ULW_ALPHA);
+}
 static void LayoutOverlay() {
     RECT wa{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int w = 340, h = 72;
-    int x = wa.left + ((wa.right - wa.left) - w) / 2;
-    int y = wa.bottom - h - 28;
-    g_overlayBaseX = x;
-    g_overlayBaseY = y;
-    SetWindowPos(g_overlay, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    g_overlayBaseX = wa.left + ((wa.right - wa.left) - kPillW) / 2;
+    g_overlayBaseY = g_cfg.pillPosition == "bottom" ? wa.bottom - kPillH - 26 : wa.top + 12;
+}
+// one animation tick: slide and fade in on show, shake on error, then present
+static void RenderOverlay() {
+    if (g_headless || !g_overlay || g_overlayState == 0) return;
+    DWORD now = GetTickCount();
+    bool meeting = !g_overlayText.empty();
+    PaintPillFrame(g_overlayState, now, meeting);
+    double p = std::min(1.0, (double)(now - g_overlayStart) / 190.0);
+    double ease = 1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p);
+    int slide = (int)((1.0 - ease) * 14.0);
+    int y = g_overlayBaseY + (g_cfg.pillPosition == "bottom" ? slide : -slide);
+    int x = g_overlayBaseX;
+    if (g_overlayState == 3) {
+        double el = (double)(now - g_stateStart);
+        if (el < 520) x += (int)(sin(el * 0.09) * 6.0 * (1.0 - el / 520.0));
+    }
+    PresentPill(x, y, (BYTE)(255.0 * ease));
 }
 static void ShowOverlay(bool show) {
     if (g_headless || !g_overlay) return;
     if (show) {
-        if (g_overlayState == 0) g_overlayState = 1;
-        g_overlayStart = GetTickCount();
+        if (g_overlayState == 0) SetOverlayState(1);
+        if (!IsWindowVisible(g_overlay)) {
+            g_overlayStart = GetTickCount();
+            memset(g_levelHist, 0, sizeof(g_levelHist));
+            g_level = 0;
+        }
         LayoutOverlay();
+        RenderOverlay();
         ShowWindow(g_overlay, SW_SHOWNOACTIVATE);
-        Log("overlay shown");
-    }
-    else ShowWindow(g_overlay, SW_HIDE);
+        RenderOverlay();
+    } else ShowWindow(g_overlay, SW_HIDE);
 }
 static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_CREATE: {
-        HRGN r = CreateRoundRectRgn(0, 0, 341, 73, 26, 26);
-        SetWindowRgn(hwnd, r, TRUE);
-        return 0;
-    }
-    case WM_PAINT: {
-        PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
-        RECT rc{}; GetClientRect(hwnd, &rc);
-        int state = g_overlayState ? g_overlayState : 1;
-        COLORREF tileCol = state == 2 ? RGB(0x1E, 0x7A, 0x46)
-                           : state == 3 ? RGB(0xB0, 0x3A, 0x2E)
-                                        : RGB(0xD6, 0x2C, 0x3A);
-        HBRUSH bg = CreateSolidBrush(RGB(0x1B, 0x1B, 0x22));
-        HRGN fillRgn = CreateRoundRectRgn(0, 0, rc.right, rc.bottom, 26, 26);
-        FillRgn(hdc, fillRgn, bg);
-        DeleteObject(fillRgn);
-        DeleteObject(bg);
-        HPEN pen = CreatePen(PS_SOLID, 1, state == 3 ? RGB(0x8A, 0x3A, 0x32) : RGB(0x3A, 0x3A, 0x44));
-        HGDIOBJ op = SelectObject(hdc, pen);
-        HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        RoundRect(hdc, 0, 0, rc.right, rc.bottom, 26, 26);
-        SelectObject(hdc, op); SelectObject(hdc, ob); DeleteObject(pen);
-        // icon tile
-        {
-            HRGN tileRgn = CreateRoundRectRgn(14, 14, 58, 58, 14, 14);
-            HBRUSH tileFill = CreateSolidBrush(tileCol);
-            FillRgn(hdc, tileRgn, tileFill);
-            DeleteObject(tileFill);
-            DeleteObject(tileRgn);
-            HPEN whitePen = CreatePen(PS_SOLID, 3, RGB(255, 255, 255));
-            HGDIOBJ oldWp = SelectObject(hdc, whitePen);
-            if (state == 2) {
-                POINT pts[] = {{26, 37}, {33, 44}, {47, 27}};
-                Polyline(hdc, pts, 3);
-            } else {
-                // microphone: capsule, cradle arc, stem
-                RoundRect(hdc, 31, 21, 41, 39, 9, 9);
-                Arc(hdc, 26, 30, 46, 48, 26, 39, 46, 39);
-                MoveToEx(hdc, 36, 44, nullptr);
-                LineTo(hdc, 36, 51);
-                MoveToEx(hdc, 30, 51, nullptr);
-                LineTo(hdc, 42, 51);
-                if (state == 3) {
-                    HPEN slashPen = CreatePen(PS_SOLID, 3, RGB(255, 255, 255));
-                    HGDIOBJ oldSlash = SelectObject(hdc, slashPen);
-                    MoveToEx(hdc, 22, 50, nullptr);
-                    LineTo(hdc, 50, 22);
-                    SelectObject(hdc, oldSlash);
-                    DeleteObject(slashPen);
-                }
-            }
-            SelectObject(hdc, oldWp);
-            DeleteObject(whitePen);
-        }
-        HFONT font = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                 DEFAULT_PITCH, L"Segoe UI");
-        HFONT small = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                  DEFAULT_PITCH, L"Segoe UI");
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, RGB(0xF2, 0xF2, 0xF5));
-        const wchar_t* title = state == 2 ? L"Done"
-                               : state == 3 ? L"Did not hear anything"
-                               : (!g_overlayText.empty() ? g_overlayText.c_str()
-                                                         : (g_cfg.tapMode ? L"Listening - tap hotkey to stop" : L"Listening"));
-        RECT tr{70, 10, state == 1 ? rc.right - 110 : rc.right - 14, 34};
-        HGDIOBJ of1 = SelectObject(hdc, font);
-        DrawTextW(hdc, title, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        SelectObject(hdc, of1);
-        HGDIOBJ of2 = SelectObject(hdc, small);
-        SetTextColor(hdc, RGB(0x9A, 0x9A, 0xA5));
-        RECT tr2{70, 36, rc.right - 14, 60};
-        const wchar_t* live = state == 2 ? L"pasted at the cursor"
-                              : state == 3 ? L"hold the hotkey and speak up"
-                                           : (g_liveText.empty() ? L"(speak now)" : g_liveText.c_str());
-        DrawTextW(hdc, live, -1, &tr2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        SelectObject(hdc, of2);
-        // level bars on the right while listening
-        if (state == 1) {
-            DWORD now = GetTickCount();
-            HBRUSH barFill = CreateSolidBrush(g_blinkOn ? RGB(255, 96, 84) : RGB(214, 44, 58));
-            for (int i = 0; i < 5; i++) {
-                double ph = sin((double)(now + i * 170) * 0.012);
-                int bh = 8 + (int)((ph * 0.5 + 0.5) * 20);
-                int bx = rc.right - 104 + i * 17;
-                HRGN barRgn = CreateRoundRectRgn(bx, 52 - bh, bx + 8, 52, 4, 4);
-                FillRgn(hdc, barRgn, barFill);
-                DeleteObject(barRgn);
-            }
-            DeleteObject(barFill);
-        }
-        DeleteObject(font); DeleteObject(small);
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-    case WM_ERASEBKGND: return 1;
-    }
+    // clicks fall through to whatever is under the bar
+    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
@@ -1336,9 +1383,11 @@ static bool StartWaveCapture() {
         g_waveIn = nullptr;
         return false;
     }
-    for (int i = 0; i < 8; i++) {
+    // 100 ms buffers: the level meter reads fresh samples and a key release
+    // never loses more than a tenth of a second at the tail of the utterance
+    for (int i = 0; i < 16; i++) {
         auto* b = new CaptureBuf();
-        b->data.resize(64000);
+        b->data.resize(3200);
         ZeroMemory(&b->hdr, sizeof(b->hdr));
         b->hdr.lpData = b->data.data();
         b->hdr.dwBufferLength = (DWORD)b->data.size();
@@ -1376,15 +1425,41 @@ static void StopWaveCapture(std::vector<float>& out) {
     LeaveCriticalSection(&g_pcmCs);
 }
 
+// feeds the bar: reads the mic level (our own capture, or the sapi audio level),
+// smooths it with a fast attack and a slow release, and pushes it into the history
+static void SampleLevel() {
+    float raw = 0;
+    if (g_previewing) {
+        // a few syllables of fake speech so the bar can be judged without a mic
+        double ts = (double)(GetTickCount() - g_stateStart) / 1000.0;
+        double env = 0.5 + 0.5 * sin(ts * 5.3) * sin(ts * 1.7 + 0.6);
+        raw = (float)std::max(0.05, std::min(1.0, 0.15 + 0.8 * env * env));
+    } else if (g_waveIn && g_pcmCsReady) {
+        EnterCriticalSection(&g_pcmCs);
+        size_t n = g_pcm.size(), w = std::min<size_t>(n, 1600);
+        double acc = 0;
+        for (size_t i = n - w; i < n; i++) { double v = g_pcm[i] / 32768.0; acc += v * v; }
+        LeaveCriticalSection(&g_pcmCs);
+        if (w) raw = std::min(1.0f, (float)sqrt(acc / (double)w) * 7.0f);
+    } else if (g_rec && g_listening) {
+        SPRECOGNIZERSTATUS st{};
+        if (SUCCEEDED(g_rec->GetStatus(&st))) raw = std::min(1.0f, st.AudioStatus.dwAudioLevel / 60.0f);
+    }
+    g_level += (raw - g_level) * (raw > g_level ? 0.65f : 0.18f);
+    memmove(&g_levelHist[1], &g_levelHist[0], sizeof(g_levelHist) - sizeof(float));
+    g_levelHist[0] = g_level;
+}
+
 // dictation state transitions --------------------------------------------------
 static void StartListening() {
     if (!g_enabled || g_listening || g_finishing || !g_rec) return;
+    g_previewing = false;
     g_buffer.clear(); g_liveText.clear();
     if (g_cfg.neuralEngine) {
         if (EnsureNeural() && StartWaveCapture()) {
             g_neuralListening = true;
             g_listening = true; g_blinkOn = true;
-            SetTimer(g_hwnd, IDT_OVERLAY, 50, nullptr);
+            SetTimer(g_hwnd, IDT_OVERLAY, 33, nullptr);
             ShowOverlay(true);
             InvalidateRect(g_overlay, nullptr, FALSE);
             return;
@@ -1394,7 +1469,7 @@ static void StartListening() {
     HRESULT hr = g_rec->SetRecoState(SPRST_ACTIVE);
     if (FAILED(hr)) { LogHr("SetRecoState ACTIVE", hr); return; }
     g_listening = true; g_blinkOn = true;
-    SetTimer(g_hwnd, IDT_OVERLAY, 50, nullptr);
+    SetTimer(g_hwnd, IDT_OVERLAY, 33, nullptr);
     ShowOverlay(true);
     InvalidateRect(g_overlay, nullptr, FALSE);
 }
@@ -1413,14 +1488,20 @@ static void CancelListening() {
 }
 static void ShowOverlayState(int state, UINT hideMs) {
     if (g_headless) return;
-    g_overlayState = state;
+    SetOverlayState(state);
     ShowOverlay(true);
-    SetTimer(g_hwnd, IDT_OVERLAY, 50, nullptr);
+    SetTimer(g_hwnd, IDT_OVERLAY, 33, nullptr);
     if (hideMs) SetTimer(g_hwnd, IDT_OVERLAY_HIDE, hideMs, nullptr);
 }
 static void FinishListening() {
-    KillTimer(g_hwnd, IDT_FINISH); KillTimer(g_hwnd, IDT_OVERLAY);
+    KillTimer(g_hwnd, IDT_FINISH);
     g_finishing = false; g_listening = false;
+    if (!g_headless && g_overlayState == 1) {
+        // working state while the model decodes; one frame is drawn up front
+        // because a neural decode blocks this thread
+        SetOverlayState(4);
+        RenderOverlay();
+    }
     std::wstring text;
     if (g_neuralListening) {
         g_neuralListening = false;
@@ -1512,6 +1593,7 @@ static LRESULT CALLBACK HookProc(int nCode, WPARAM wp, LPARAM lp) {
 // history viewer (searchable) ---------------------------------------------------
 static HWND g_histWnd = nullptr, g_histSearch = nullptr, g_histText = nullptr;
 static std::vector<std::wstring> g_historyLines;
+static std::vector<std::wstring> g_histShown; // rows in the main window list, same order as the list
 static void RefreshHistoryView() {
     wchar_t buf[512];
     std::wstring filter;
@@ -1527,14 +1609,38 @@ static void RefreshHistoryView() {
     for (auto& line : SplitLines(content))
         if (!TrimW(line).empty()) g_historyLines.push_back(line);
     std::wstring shown;
-    for (auto& line : g_historyLines) {
-        if (filter.empty() || LowerW(line).find(filter) != std::wstring::npos) {
-            if (!shown.empty()) shown += L"\r\n";
-            shown += line;
-        }
+    g_histShown.clear();
+    bool asList = false;
+    if (g_histText) {
+        wchar_t cls[32]{};
+        GetClassNameW(g_histText, cls, 32);
+        asList = _wcsicmp(cls, L"LISTBOX") == 0;
     }
-    if (shown.empty()) shown = L"(no dictations yet)";
-    if (g_histText) SetWindowTextW(g_histText, shown.c_str());
+    if (asList) {
+        // the main window shows rows newest first, one per dictation
+        SendMessageW(g_histText, WM_SETREDRAW, FALSE, 0);
+        SendMessageW(g_histText, LB_RESETCONTENT, 0, 0);
+        for (size_t i = g_historyLines.size(); i-- > 0;) {
+            const std::wstring& line = g_historyLines[i];
+            if (!filter.empty() && LowerW(line).find(filter) == std::wstring::npos) continue;
+            g_histShown.push_back(line);
+            SendMessageW(g_histText, LB_ADDSTRING, 0, (LPARAM)line.c_str());
+        }
+        if (g_histShown.empty())
+            SendMessageW(g_histText, LB_ADDSTRING, 0, (LPARAM)(filter.empty() ? L"no dictations yet. hold the hotkey and talk."
+                                                                               : L"nothing matches that search"));
+        SendMessageW(g_histText, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(g_histText, nullptr, TRUE);
+    } else {
+        for (auto& line : g_historyLines) {
+            if (filter.empty() || LowerW(line).find(filter) != std::wstring::npos) {
+                if (!shown.empty()) shown += L"\r\n";
+                shown += line;
+            }
+        }
+        if (shown.empty()) shown = L"(no dictations yet)";
+        if (g_histText) SetWindowTextW(g_histText, shown.c_str());
+    }
     // keep last-dictation memory in sync with what is on disk
     if (!g_historyLines.empty()) {
         const std::wstring& lastLine = g_historyLines.back();
@@ -2347,7 +2453,7 @@ static bool StartMeeting() {
     }
     g_overlayText = L"Meeting recording";
     g_liveText.clear();
-    SetTimer(g_hwnd, IDT_OVERLAY, 50, nullptr);
+    SetTimer(g_hwnd, IDT_OVERLAY, 33, nullptr);
     ShowOverlay(true);
     InvalidateRect(g_overlay, nullptr, FALSE);
     Log("meeting recording started");
@@ -2620,7 +2726,7 @@ static std::vector<HWND> g_pgCtrl[6];
 static std::vector<std::wstring> g_meetingListIds;
 enum UiId : UINT {
     IDC_TAP = 4101, IDC_RESTORE, IDC_APPEND, IDC_TESTMIC, IDC_OPENCONFIG,
-    IDC_HISTSEARCH, IDC_HISTLIST, IDC_REFRESH, IDC_OPENHISTORY,
+    IDC_HISTSEARCH, IDC_HISTLIST, IDC_REFRESH, IDC_OPENHISTORY, IDC_HISTCOPY, IDC_HISTDEL, IDC_PREVIEW, IDC_PILLBOT,
     IDC_SPOKEN, IDC_FILLERS, IDC_CAPS, IDC_OPENREPL, IDC_OPENVOCAB, IDC_SCRIPTEDIT,
     IDC_ENGSAPI, IDC_ENGNEURAL, IDC_FETCHNEURAL, IDC_OPENMODELS,
     IDC_MEETINGBTN, IDC_OPENMEET, IDC_MEETLIST,
@@ -2702,6 +2808,7 @@ static void SaveConfigToFile() {
     fprintf(f, "neural_threads=%d\n", g_cfg.neuralThreads);
     fprintf(f, "neural_language=%s\n", g_cfg.neuralLanguage.c_str());
     fprintf(f, "neural_model=%s\n", g_cfg.neuralModel.c_str());
+    fprintf(f, "pill_position=%s\n", g_cfg.pillPosition.c_str());
     fprintf(f, "start_with_windows=%d\n", (int)g_cfg.startWithWindows);
     fprintf(f, "history_days=%d\n", g_cfg.historyDays);
     if (!g_cfg.ffmpegPath.empty())
@@ -2710,20 +2817,41 @@ static void SaveConfigToFile() {
         fprintf(f, "script=%s\n", Narrow(g_cfg.scriptCmd).c_str());
     fclose(f);
 }
+static bool IsToggleId(UINT id) {
+    return id == IDC_TAP || id == IDC_RESTORE || id == IDC_APPEND || id == IDC_SPOKEN ||
+           id == IDC_FILLERS || id == IDC_CAPS || id == IDC_API || id == IDC_STARTUP || id == IDC_PILLBOT;
+}
+static bool IsRadioId(UINT id) { return id == IDC_ENGSAPI || id == IDC_ENGNEURAL; }
+static bool IsOwnerDrawCtl(HWND c) { return (GetWindowLongW(c, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW; }
+// switches are owner drawn buttons that keep their state in the window user data
+static bool ChkOf(HWND c) {
+    if (!c) return false;
+    return IsOwnerDrawCtl(c) ? GetWindowLongPtrW(c, GWLP_USERDATA) != 0
+                             : SendMessageW(c, BM_GETCHECK, 0, 0) == BST_CHECKED;
+}
+static void ChkSet(HWND c, bool on) {
+    if (!c) return;
+    if (IsOwnerDrawCtl(c)) { SetWindowLongPtrW(c, GWLP_USERDATA, on ? 1 : 0); InvalidateRect(c, nullptr, FALSE); }
+    else SendMessageW(c, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+static void DarkTheme(HWND c) {
+    static HMODULE ux = LoadLibraryW(L"uxtheme.dll");
+    typedef HRESULT (WINAPI *SetThemeFn)(HWND, LPCWSTR, LPCWSTR);
+    static SetThemeFn fn = ux ? (SetThemeFn)GetProcAddress(ux, "SetWindowTheme") : nullptr;
+    if (fn && c) fn(c, L"DarkMode_Explorer", nullptr);
+}
 static HWND MakeUiCtrl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style,
                        int x, int y, int w, int h, UINT id, int page) {
     HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
                              x, y, w, h, parent, (HMENU)(uintptr_t)id, g_hInst, nullptr);
     if (c && g_uiFont) SendMessageW(c, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
     if (c) g_pgCtrl[page].push_back(c);
+    if (c && (!_wcsicmp(cls, L"EDIT") || !_wcsicmp(cls, L"COMBOBOX") || !_wcsicmp(cls, L"LISTBOX"))) DarkTheme(c);
     return c;
 }
 static void SyncControlsFromCfg() {
     if (!g_mainWnd) return;
-    auto chk = [&](UINT id, bool on) {
-        HWND c = GetDlgItem(g_mainWnd, id);
-        if (c) SendMessageW(c, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
-    };
+    auto chk = [&](UINT id, bool on) { ChkSet(GetDlgItem(g_mainWnd, id), on); };
     chk(IDC_TAP, g_cfg.tapMode);
     chk(IDC_RESTORE, g_cfg.restoreClip);
     chk(IDC_APPEND, g_cfg.appendSpace);
@@ -2749,6 +2877,7 @@ static void SyncControlsFromCfg() {
     HWND meet = GetDlgItem(g_mainWnd, IDC_MEETINGBTN);
     if (meet) SetWindowTextW(meet, g_meetingRec ? L"Stop meeting" : L"Start meeting");
     chk(IDC_STARTUP, g_cfg.startWithWindows);
+    chk(IDC_PILLBOT, g_cfg.pillPosition == "bottom");
     if (HWND mdl = GetDlgItem(g_mainWnd, IDC_MODEL)) {
         ScanModels();
         SendMessageW(mdl, CB_RESETCONTENT, 0, 0);
@@ -2779,7 +2908,7 @@ static void GatherControlsToCfg() {
     if (!g_mainWnd) return;
     auto get = [&](UINT id) {
         HWND c = GetDlgItem(g_mainWnd, id);
-        return c ? (SendMessageW(c, BM_GETCHECK, 0, 0) == BST_CHECKED) : false;
+        return ChkOf(c);
     };
     g_cfg.tapMode = get(IDC_TAP);
     g_cfg.restoreClip = get(IDC_RESTORE);
@@ -2788,6 +2917,7 @@ static void GatherControlsToCfg() {
     g_cfg.removeFillers = get(IDC_FILLERS);
     g_cfg.smartCaps = get(IDC_CAPS);
     g_cfg.apiEnabled = get(IDC_API);
+    if (GetDlgItem(g_mainWnd, IDC_PILLBOT)) g_cfg.pillPosition = get(IDC_PILLBOT) ? "bottom" : "top";
     if (GetDlgItem(g_mainWnd, IDC_STARTUP)) {
         bool want = get(IDC_STARTUP);
         if (want != g_cfg.startWithWindows) {
@@ -2972,18 +3102,21 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_uiFontTitle = CreateFontW(-30, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                     DEFAULT_PITCH, L"Segoe UI");
-        const DWORD chk = BS_AUTOCHECKBOX;
+        const DWORD chk = BS_OWNERDRAW; // drawn as a switch
         // page 0: dictate
         MakeUiCtrl(hwnd, L"BUTTON", L"Tap to talk (press the hotkey once to start, again to stop)", chk, 262, 196, 660, 28, IDC_TAP, 0);
         MakeUiCtrl(hwnd, L"BUTTON", L"Restore the clipboard after paste", chk, 262, 232, 660, 28, IDC_RESTORE, 0);
         MakeUiCtrl(hwnd, L"BUTTON", L"Add a trailing space after dictation", chk, 262, 268, 660, 28, IDC_APPEND, 0);
         MakeUiCtrl(hwnd, L"BUTTON", L"Start dictation", BS_OWNERDRAW, 262, 330, 230, 46, IDC_TESTMIC, 0);
         MakeUiCtrl(hwnd, L"BUTTON", L"Open lily.ini", BS_OWNERDRAW, 512, 330, 220, 46, IDC_OPENCONFIG, 0);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Preview the bar", BS_OWNERDRAW, 748, 330, 200, 46, IDC_PREVIEW, 0);
         // page 1: history
         MakeUiCtrl(hwnd, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 262, 124, 688, 34, IDC_HISTSEARCH, 1);
-        MakeUiCtrl(hwnd, L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 262, 172, 688, 380, IDC_HISTLIST, 1);
-        MakeUiCtrl(hwnd, L"BUTTON", L"Refresh", BS_OWNERDRAW, 262, 568, 170, 42, IDC_REFRESH, 1);
-        MakeUiCtrl(hwnd, L"BUTTON", L"Open history.txt", BS_OWNERDRAW, 452, 568, 210, 42, IDC_OPENHISTORY, 1);
+        MakeUiCtrl(hwnd, L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 262, 172, 688, 380, IDC_HISTLIST, 1);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Copy", BS_OWNERDRAW, 262, 568, 150, 42, IDC_HISTCOPY, 1);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Delete", BS_OWNERDRAW, 428, 568, 150, 42, IDC_HISTDEL, 1);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Refresh", BS_OWNERDRAW, 594, 568, 150, 42, IDC_REFRESH, 1);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Open file", BS_OWNERDRAW, 760, 568, 190, 42, IDC_OPENHISTORY, 1);
         // page 2: output
         MakeUiCtrl(hwnd, L"BUTTON", L"Spoken punctuation (period, comma, new line)", chk, 262, 132, 660, 28, IDC_SPOKEN, 2);
         MakeUiCtrl(hwnd, L"BUTTON", L"Remove filler words (um, uh)", chk, 262, 168, 660, 28, IDC_FILLERS, 2);
@@ -2996,8 +3129,8 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(gr, CB_SETCURSEL, 1, 0);
         }
         // page 3: engines
-        MakeUiCtrl(hwnd, L"BUTTON", L"SAPI (Windows built in, tiny footprint)", BS_AUTORADIOBUTTON | WS_GROUP, 262, 150, 560, 30, IDC_ENGSAPI, 3);
-        MakeUiCtrl(hwnd, L"BUTTON", L"Neural Whisper (sherpa-onnx, loads on first use)", BS_AUTORADIOBUTTON, 262, 190, 640, 30, IDC_ENGNEURAL, 3);
+        MakeUiCtrl(hwnd, L"BUTTON", L"SAPI (Windows built in, tiny footprint)", BS_OWNERDRAW, 262, 150, 560, 30, IDC_ENGSAPI, 3);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Neural model (sherpa-onnx, loads on first use)", BS_OWNERDRAW, 262, 190, 640, 30, IDC_ENGNEURAL, 3);
         if (HWND lang = MakeUiCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 262, 262, 440, 300, IDC_LANG, 3)) {
             for (auto& o : kLangOpts) SendMessageW(lang, CB_ADDSTRING, 0, (LPARAM)o.label);
             SendMessageW(lang, CB_SETCURSEL, 0, 0);
@@ -3014,7 +3147,8 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MakeUiCtrl(hwnd, L"BUTTON", L"Run the local HTTP API (127.0.0.1)", chk, 262, 232, 560, 28, IDC_API, 5);
         MakeUiCtrl(hwnd, L"EDIT", L"17890", WS_BORDER | ES_AUTOHSCROLL, 262, 278, 140, 32, IDC_APIPORT, 5);
         MakeUiCtrl(hwnd, L"BUTTON", L"Start lily when I sign in to Windows", chk, 262, 328, 560, 28, IDC_STARTUP, 5);
-        MakeUiCtrl(hwnd, L"BUTTON", L"Save settings", BS_OWNERDRAW, 262, 376, 230, 46, IDC_SAVE, 5);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Show the bar at the bottom of the screen instead of the top", chk, 262, 364, 640, 28, IDC_PILLBOT, 5);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Save settings", BS_OWNERDRAW, 262, 414, 230, 46, IDC_SAVE, 5);
         return 0;
     }
     case WM_PAINT: {
@@ -3064,7 +3198,7 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const wchar_t* titles[] = {L"Dictate", L"History", L"Output steps", L"Engines", L"Meetings", L"Settings"};
         const wchar_t* subs[] = {
             L"Hold the hotkey, talk, let go. Text lands at the cursor.",
-            L"Every dictation, newest at the bottom. Type to filter.",
+            L"Every dictation, newest first. Type to filter, select a row to copy or delete it.",
             L"Clean the text up before it is pasted. Runs in this order.",
             L"Pick the recognizer. Neural loads on first use only.",
             L"Mic and system audio, transcribed when you stop.",
@@ -3089,7 +3223,7 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                            762, 134, 170, 26, g_uiFontSmall, RGB(245, 245, 248),
                            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
-            UiDrawText(hdc, L"Idle footprint stays small. The neural engine loads on first use and is freed back to the OS only when Lily exits.",
+            UiDrawText(hdc, L"Idle footprint stays small. The neural engine loads on first use and is freed back to the OS only when lily exits.",
                        262, 400, 688, 52, g_uiFontSmall, RGB(150, 150, 162));
             UiDrawText(hdc, L"Esc while the hotkey is held throws the current dictation away. Ctrl+Alt+V pastes the last one again. Ctrl+Alt+M toggles a meeting. Ctrl+Alt+A opens annotate.",
                        262, 458, 688, 52, g_uiFontSmall, RGB(150, 150, 162));
@@ -3112,10 +3246,10 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             UiDrawText(hdc, s2, 274, 432, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             UiDrawText(hdc, L"Folder: " + g_cfg.neuralModelDir, 274, 462, 650, 22, g_uiFontSmall, RGB(150, 150, 162), DT_LEFT | DT_SINGLELINE);
         } else if (g_uiPage == 5) {
-            UiCard(hdc, 250, 450, 700, 64);
+            UiCard(hdc, 250, 488, 700, 64);
             UiDrawText(hdc, L"API port changes need a restart. Engine, hotkey, and output settings apply right away. Save writes everything to lily.ini.",
-                       274, 462, 652, 44, g_uiFontSmall, RGB(180, 180, 192));
-            UiDrawText(hdc, L"Port:", 262, 282, 50, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                       274, 500, 652, 44, g_uiFontSmall, RGB(180, 180, 192));
+            UiDrawText(hdc, L"API port", 420, 280, 200, 26, g_uiFontSmall, RGB(160, 160, 174), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -3125,6 +3259,63 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (dis->CtlType != ODT_BUTTON) return TRUE;
         HDC hdc = dis->hDC;
         RECT rc = dis->rcItem;
+        if (IsRadioId(dis->CtlID)) {
+            bool on = ChkOf(dis->hwndItem);
+            HBRUSH page = CreateSolidBrush(RGB(27, 27, 33));
+            FillRect(hdc, &rc, page);
+            DeleteObject(page);
+            int cy = (rc.top + rc.bottom) / 2;
+            HPEN rp = CreatePen(PS_SOLID, 2, on ? RGB(206, 44, 58) : RGB(110, 112, 124));
+            HGDIOBJ op = SelectObject(hdc, rp);
+            HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Ellipse(hdc, rc.left + 3, cy - 9, rc.left + 21, cy + 9);
+            SelectObject(hdc, op); SelectObject(hdc, ob);
+            DeleteObject(rp);
+            if (on) {
+                HBRUSH dot = CreateSolidBrush(RGB(206, 44, 58));
+                HGDIOBJ ob2 = SelectObject(hdc, dot);
+                HGDIOBJ op2 = SelectObject(hdc, GetStockObject(NULL_PEN));
+                Ellipse(hdc, rc.left + 8, cy - 4, rc.left + 17, cy + 5);
+                SelectObject(hdc, ob2); SelectObject(hdc, op2);
+                DeleteObject(dot);
+            }
+            wchar_t lb[256]{};
+            GetWindowTextW(dis->hwndItem, lb, 256);
+            RECT tr{rc.left + 32, rc.top, rc.right, rc.bottom};
+            HFONT of = (HFONT)SelectObject(hdc, g_uiFont);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(230, 230, 238));
+            DrawTextW(hdc, lb, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, of);
+            return TRUE;
+        }
+        if (IsToggleId(dis->CtlID)) {
+            bool on = ChkOf(dis->hwndItem);
+            HBRUSH page = CreateSolidBrush(RGB(27, 27, 33));
+            FillRect(hdc, &rc, page);
+            DeleteObject(page);
+            int cy = (rc.top + rc.bottom) / 2;
+            HRGN track = CreateRoundRectRgn(rc.left + 2, cy - 11, rc.left + 44, cy + 11, 22, 22);
+            HBRUSH tf = CreateSolidBrush(on ? RGB(206, 44, 58) : RGB(58, 60, 70));
+            FillRgn(hdc, track, tf);
+            DeleteObject(tf); DeleteObject(track);
+            int kx = on ? rc.left + 25 : rc.left + 6;
+            HBRUSH kb = CreateSolidBrush(RGB(250, 250, 252));
+            HGDIOBJ ob = SelectObject(hdc, kb);
+            HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
+            Ellipse(hdc, kx, cy - 8, kx + 17, cy + 9);
+            SelectObject(hdc, ob); SelectObject(hdc, op);
+            DeleteObject(kb);
+            wchar_t lb[256]{};
+            GetWindowTextW(dis->hwndItem, lb, 256);
+            RECT tr{rc.left + 56, rc.top, rc.right, rc.bottom};
+            HFONT of = (HFONT)SelectObject(hdc, g_uiFontSmall);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(225, 225, 232));
+            DrawTextW(hdc, lb, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(hdc, of);
+            return TRUE;
+        }
         HRGN rgn = CreateRoundRectRgn(rc.left, rc.top, rc.right, rc.bottom, 12, 12);
         bool accent = (dis->CtlID == IDC_TESTMIC || dis->CtlID == IDC_SAVE);
         HBRUSH fill = CreateSolidBrush((dis->itemState & ODS_SELECTED)
@@ -3167,16 +3358,17 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (code != BN_CLICKED) return 0;
+        if (IsToggleId(id)) ChkSet((HWND)lp, !ChkOf((HWND)lp));
         switch (id) {
-        case IDC_TAP: g_cfg.tapMode = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
-        case IDC_RESTORE: g_cfg.restoreClip = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
-        case IDC_APPEND: g_cfg.appendSpace = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
-        case IDC_SPOKEN: g_cfg.spokenPunct = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
-        case IDC_FILLERS: g_cfg.removeFillers = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
-        case IDC_CAPS: g_cfg.smartCaps = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
-        case IDC_API: g_cfg.apiEnabled = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; break;
-        case IDC_ENGSAPI: g_cfg.neuralEngine = false; Log("engine set to sapi"); InvalidateRect(hwnd, nullptr, FALSE); break;
-        case IDC_ENGNEURAL: g_cfg.neuralEngine = true; Log("engine set to neural"); InvalidateRect(hwnd, nullptr, FALSE); break;
+        case IDC_TAP: g_cfg.tapMode = ChkOf((HWND)lp); break;
+        case IDC_RESTORE: g_cfg.restoreClip = ChkOf((HWND)lp); break;
+        case IDC_APPEND: g_cfg.appendSpace = ChkOf((HWND)lp); break;
+        case IDC_SPOKEN: g_cfg.spokenPunct = ChkOf((HWND)lp); break;
+        case IDC_FILLERS: g_cfg.removeFillers = ChkOf((HWND)lp); break;
+        case IDC_CAPS: g_cfg.smartCaps = ChkOf((HWND)lp); break;
+        case IDC_API: g_cfg.apiEnabled = ChkOf((HWND)lp); break;
+        case IDC_ENGSAPI: g_cfg.neuralEngine = false; Log("engine set to sapi"); SyncControlsFromCfg(); InvalidateRect(hwnd, nullptr, FALSE); break;
+        case IDC_ENGNEURAL: g_cfg.neuralEngine = true; Log("engine set to neural"); SyncControlsFromCfg(); InvalidateRect(hwnd, nullptr, FALSE); break;
         case IDC_TESTMIC:
             if (g_listening && !g_finishing) PostMessageW(g_hwnd, WM_FINISH_LISTEN, 0, 0);
             else if (!g_listening && !g_finishing) StartListening();
@@ -3184,6 +3376,41 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_OPENCONFIG:
             ShellExecuteW(hwnd, L"open", g_cfg.configPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
+        case IDC_PREVIEW:
+            if (!g_listening && !g_finishing && !g_previewing) {
+                g_cfg.pillPosition = ChkOf(GetDlgItem(hwnd, IDC_PILLBOT)) ? "bottom" : "top";
+                g_previewing = true;
+                SetOverlayState(1);
+                ShowOverlay(true);
+                SetTimer(g_hwnd, IDT_OVERLAY, 33, nullptr);
+                SetTimer(g_hwnd, IDT_PREVIEW1, 2800, nullptr);
+            }
+            break;
+        case IDC_HISTCOPY:
+        case IDC_HISTDEL: {
+            HWND lb = GetDlgItem(hwnd, IDC_HISTLIST);
+            LRESULT sel = lb ? SendMessageW(lb, LB_GETCURSEL, 0, 0) : LB_ERR;
+            if (sel == LB_ERR || sel >= (LRESULT)g_histShown.size()) break;
+            std::wstring line = g_histShown[(size_t)sel];
+            if (id == IDC_HISTCOPY) {
+                size_t close = line.rfind(L"] ");
+                WriteClipboardText(TrimW(close == std::wstring::npos ? line : line.substr(close + 2)));
+            } else {
+                std::string kept;
+                bool removed = false;
+                for (auto& l : SplitLines(ReadTextFileUtf8(g_cfg.historyPath))) {
+                    if (TrimW(l).empty()) continue;
+                    if (!removed && l == line) { removed = true; continue; }
+                    kept += Narrow(l) + "\n";
+                }
+                FILE* hf = nullptr;
+                if (_wfopen_s(&hf, g_cfg.historyPath.c_str(), L"wb") == 0 && hf) { fwrite(kept.data(), 1, kept.size(), hf); fclose(hf); }
+                g_histSearch = GetDlgItem(hwnd, IDC_HISTSEARCH);
+                g_histText = lb;
+                RefreshHistoryView();
+            }
+            break;
+        }
         case IDC_REFRESH:
             g_histSearch = GetDlgItem(hwnd, IDC_HISTSEARCH);
             g_histText = GetDlgItem(hwnd, IDC_HISTLIST);
@@ -3291,11 +3518,26 @@ static void ShowMainWindow() {
     }
     g_mainWnd = CreateWindowExW(0, L"LilySettingsWindow", L"lily - settings",
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                                CW_USEDEFAULT, CW_USEDEFAULT, 1020, 680,
+                                g_offscreenUi ? -24000 : CW_USEDEFAULT, g_offscreenUi ? -24000 : CW_USEDEFAULT, 1020, 680,
                                 nullptr, nullptr, g_hInst, nullptr);
     if (!g_mainWnd) return;
+    {
+        // dark title bar and caption colours (windows 10 2004 and later, ignored before that)
+        static HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+        typedef HRESULT (WINAPI *DwmSetFn)(HWND, DWORD, LPCVOID, DWORD);
+        DwmSetFn setAttr = dwm ? (DwmSetFn)GetProcAddress(dwm, "DwmSetWindowAttribute") : nullptr;
+        if (setAttr) {
+            BOOL dark = TRUE;
+            COLORREF cap = RGB(20, 20, 25), txt = RGB(220, 220, 228);
+            setAttr(g_mainWnd, 20, &dark, sizeof(dark));
+            setAttr(g_mainWnd, 35, &cap, sizeof(cap));
+            setAttr(g_mainWnd, 36, &txt, sizeof(txt));
+        }
+    }
     SwitchPage(0);
-    if (!g_headless) {
+    if (g_offscreenUi) {
+        ShowWindow(g_mainWnd, SW_SHOWNOACTIVATE); // far outside every monitor, only for rendering
+    } else if (!g_headless) {
         ShowWindow(g_mainWnd, SW_SHOW);
         SetForegroundWindow(g_mainWnd);
     }
@@ -3424,29 +3666,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDT_FINISH: FinishListening(); return 0;
         case IDT_OVERLAY: {
             if (!g_overlay || g_overlayState == 0) return 0;
-            DWORD now = GetTickCount();
-            DWORD el = now - g_overlayStart;
-            if (g_overlayState == 1 && el < 200) {
-                int y = g_overlayBaseY + (int)((200 - el) * 22 / 200);
-                SetWindowPos(g_overlay, HWND_TOPMOST, g_overlayBaseX, y, 340, 72, SWP_NOACTIVATE | SWP_NOSIZE);
-                SetLayeredWindowAttributes(g_overlay, 0, (BYTE)(120 + 135 * (int)el / 200), LWA_ALPHA);
-            } else if (g_overlayState == 1) {
-                SetLayeredWindowAttributes(g_overlay, 0, 255, LWA_ALPHA);
-            }
-            if (g_overlayState == 3) {
-                if (el < 700) {
-                    int off = (int)(sin((double)el * 0.11) * 7.0 * (1.0 - (double)el / 700.0));
-                    SetWindowPos(g_overlay, HWND_TOPMOST, g_overlayBaseX + off, g_overlayBaseY, 340, 72,
-                                 SWP_NOACTIVATE | SWP_NOSIZE);
-                } else {
-                    SetWindowPos(g_overlay, HWND_TOPMOST, g_overlayBaseX, g_overlayBaseY, 340, 72,
-                                 SWP_NOACTIVATE | SWP_NOSIZE);
-                }
-            }
-            g_blinkOn = ((now / 550) % 2) == 0;
-            InvalidateRect(g_overlay, nullptr, FALSE);
+            if (g_overlayState == 1 || g_overlayState == 4) SampleLevel();
+            RenderOverlay();
             return 0;
         }
+        case IDT_PREVIEW1:
+            KillTimer(hwnd, IDT_PREVIEW1);
+            SetOverlayState(4);
+            SetTimer(hwnd, IDT_PREVIEW2, 700, nullptr);
+            return 0;
+        case IDT_PREVIEW2:
+            KillTimer(hwnd, IDT_PREVIEW2);
+            g_previewing = false;
+            SetOverlayState(2);
+            SetTimer(hwnd, IDT_PREVIEW3, 1000, nullptr);
+            return 0;
+        case IDT_PREVIEW3:
+            KillTimer(hwnd, IDT_PREVIEW3);
+            SetTimer(hwnd, IDT_OVERLAY_HIDE, 10, nullptr);
+            return 0;
         case IDT_OVERLAY_HIDE:
             KillTimer(hwnd, IDT_OVERLAY_HIDE);
             KillTimer(hwnd, IDT_OVERLAY);
@@ -3567,6 +3805,132 @@ static bool RegisterClasses() {
     mc.hbrBackground = CreateSolidBrush(RGB(27, 27, 33)); mc.lpszClassName = L"LilySettingsWindow";
     if (!RegisterClassExW(&mc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     return true;
+}
+
+// --render-pill out.bmp: draws every bar state into a sheet without creating a window
+static int RenderPillSheet(const std::wstring& outBmp) {
+    struct Scene { const char* name; int state; bool meeting; int hist; DWORD age; };
+    const Scene scenes[] = {
+        {"listening, silent", 1, false, 0, 0}, {"listening, talking", 1, false, 1, 0},
+        {"listening, soft", 1, false, 2, 0},   {"meeting", 1, true, 1, 0},
+        {"working", 4, false, 0, 0},           {"done", 2, false, 0, 400},
+        {"nothing heard", 3, false, 0, 400},   {"done, just started", 2, false, 0, 90},
+    };
+    const int S = 3, cellW = kPillW * S + 40, cellH = kPillH * S + 40, cols = 2, rows = 4;
+    int W = cellW * cols, H = cellH * rows;
+    std::vector<unsigned char> img((size_t)W * H * 3, 0);
+    DWORD now = 100000;
+    for (int i = 0; i < 8; i++) {
+        const Scene& sc = scenes[i];
+        for (int k = 0; k < 24; k++) {
+            float v = 0;
+            if (sc.hist == 1) v = 0.15f + 0.8f * fabsf((float)sin(k * 0.55 + 1.0)) * (1.0f - k / 40.0f);
+            if (sc.hist == 2) v = 0.12f + 0.25f * fabsf((float)sin(k * 0.8));
+            g_levelHist[k] = v;
+        }
+        g_stateStart = now - sc.age;
+        PaintPillFrame(sc.state, now, sc.meeting);
+        int ox = (i % cols) * cellW + 20, oy = (i / cols) * cellH + 20;
+        for (int y = 0; y < kPillH * S; y++)
+            for (int x = 0; x < kPillW * S; x++) {
+                // bilinear sample of the premultiplied pill, then composite over a dark title bar colour
+                float fx = (x + 0.5f) / S - 0.5f, fy = (y + 0.5f) / S - 0.5f;
+                int x0 = std::max(0, std::min(kPillW - 1, (int)floorf(fx))), y0 = std::max(0, std::min(kPillH - 1, (int)floorf(fy)));
+                int x1 = std::min(kPillW - 1, x0 + 1), y1 = std::min(kPillH - 1, y0 + 1);
+                float tx = std::max(0.0f, std::min(1.0f, fx - x0)), ty = std::max(0.0f, std::min(1.0f, fy - y0));
+                float ch[4] = {0, 0, 0, 0};
+                for (int c = 0; c < 4; c++) {
+                    int sh = c * 8;
+                    float a = (float)((g_pillBits[y0 * kPillW + x0] >> sh) & 255), b = (float)((g_pillBits[y0 * kPillW + x1] >> sh) & 255);
+                    float d = (float)((g_pillBits[y1 * kPillW + x0] >> sh) & 255), e = (float)((g_pillBits[y1 * kPillW + x1] >> sh) & 255);
+                    ch[c] = (a + (b - a) * tx) * (1 - ty) + (d + (e - d) * tx) * ty;
+                }
+                float A = ch[3];
+                float bg[3] = {27, 29, 32};
+                float out[3] = {ch[2] + bg[0] * (255 - A) / 255, ch[1] + bg[1] * (255 - A) / 255, ch[0] + bg[2] * (255 - A) / 255};
+                size_t o = (((size_t)(oy + y)) * W + (ox + x)) * 3;
+                img[o] = (unsigned char)std::min(255.0f, out[0]); img[o + 1] = (unsigned char)std::min(255.0f, out[1]);
+                img[o + 2] = (unsigned char)std::min(255.0f, out[2]);
+            }
+        // flat background colour for the rest of this cell
+    }
+    // fill untouched pixels with the same bar colour
+    for (size_t p = 0; p < (size_t)W * H; p++)
+        if (!img[p * 3] && !img[p * 3 + 1] && !img[p * 3 + 2]) { img[p * 3] = 27; img[p * 3 + 1] = 29; img[p * 3 + 2] = 32; }
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, outBmp.c_str(), L"wb") != 0 || !f) return 1;
+    BITMAPFILEHEADER fh{}; BITMAPINFOHEADER ih{};
+    size_t rowBytes = ((size_t)W * 3 + 3) & ~3u;
+    fh.bfType = 0x4D42; fh.bfOffBits = sizeof(fh) + sizeof(ih); fh.bfSize = (DWORD)(fh.bfOffBits + rowBytes * H);
+    ih.biSize = sizeof(ih); ih.biWidth = W; ih.biHeight = H; ih.biPlanes = 1; ih.biBitCount = 24;
+    fwrite(&fh, 1, sizeof(fh), f); fwrite(&ih, 1, sizeof(ih), f);
+    std::vector<unsigned char> row(rowBytes, 0);
+    for (int y = H - 1; y >= 0; y--) {
+        for (int x = 0; x < W; x++) {
+            size_t o = ((size_t)y * W + x) * 3;
+            row[x * 3] = img[o + 2]; row[x * 3 + 1] = img[o + 1]; row[x * 3 + 2] = img[o];
+        }
+        fwrite(row.data(), 1, rowBytes, f);
+    }
+    fclose(f);
+    return 0;
+}
+
+// --render-ui dir: draws every settings page to dir\page-N.bmp. the window is created far
+// outside every monitor, so nothing shows up on screen while it renders.
+static int RenderUiPages(const std::wstring& dir) {
+    g_headless = true; g_offscreenUi = true;
+    EnsureDir(dir);
+    // sample history so the list page has something to show, never the real file
+    EnsureDir(g_cfg.cacheDir);
+    g_cfg.historyPath = g_cfg.cacheDir + L"\\render-history.txt";
+    {
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, g_cfg.historyPath.c_str(), L"wb") == 0 && f) {
+            fputs("[2026-12-08 09:12:41] Can you send me the deck before the standup?\n"
+                  "[2026-12-08 09:40:02] I will look at the failing build after lunch.\n"
+                  "[2026-12-08 10:05:17] Let's move the review to Thursday morning.\n", f);
+            fclose(f);
+        }
+    }
+    ShowMainWindow();
+    if (!g_mainWnd) return 1;
+    RECT wr{};
+    GetWindowRect(g_mainWnd, &wr);
+    int w = wr.right - wr.left, h = wr.bottom - wr.top;
+    HDC scr = GetDC(nullptr);
+    {   // the compositor lags behind a window that was only just shown, so let it settle first
+        MSG m{};
+        ULONGLONG end = GetTickCount64() + 1500;
+        while (GetTickCount64() < end) {
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+            Sleep(10);
+        }
+    }
+    for (int page = 0; page < 6; page++) {
+        SwitchPage(page);
+        MSG m{};
+        ULONGLONG end = GetTickCount64() + 900;
+        while (GetTickCount64() < end) {
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+            Sleep(10);
+        }
+        RedrawWindow(g_mainWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_ERASE);
+        HDC mem = CreateCompatibleDC(scr);
+        HBITMAP bmp = CreateCompatibleBitmap(scr, w, h);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        PrintWindow(g_mainWnd, mem, 2);
+        SelectObject(mem, old);
+        wchar_t name[64];
+        _snwprintf_s(name, 64, _TRUNCATE, L"\\page-%d.bmp", page);
+        SaveBitmapAsBmp(bmp, dir + name);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+    }
+    ReleaseDC(nullptr, scr);
+    DeleteFileW(g_cfg.historyPath.c_str());
+    DestroyWindow(g_mainWnd);
+    return 0;
 }
 
 // --selftest: pure checks of the text pipeline, search, parsers and file helpers.
@@ -3702,6 +4066,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     bool checkMode = false;
     bool mcpMode = false;
     bool selfTest = false;
+    std::wstring renderPillPath, renderUiDir;
     bool meetingTest = false;
     int meetingSeconds = 10;
     bool annotTest = false;
@@ -3715,6 +4080,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         if (cmd.find(L"--mcp") != std::wstring::npos || TrimW(cmd) == L"mcp") mcpMode = true;
         if (cmd.find(L"--segments") != std::wstring::npos) g_segmentOutput = true;
         if (cmd.find(L"--selftest") != std::wstring::npos) selfTest = true;
+        {
+            size_t ru = cmd.find(L"--render-ui");
+            if (ru != std::wstring::npos) {
+                std::wstring rest = TrimW(cmd.substr(ru + wcslen(L"--render-ui")));
+                if (!rest.empty() && rest.front() == L'"') rest = rest.substr(1, rest.find(L'"', 1) - 1);
+                else rest = rest.substr(0, rest.find_first_of(L" \t"));
+                renderUiDir = rest;
+            }
+            size_t rp = cmd.find(L"--render-pill");
+            if (rp != std::wstring::npos) {
+                std::wstring rest = TrimW(cmd.substr(rp + wcslen(L"--render-pill")));
+                if (!rest.empty() && rest.front() == L'"') rest = rest.substr(1, rest.find(L'"', 1) - 1);
+                else rest = rest.substr(0, rest.find_first_of(L" \t"));
+                renderPillPath = rest;
+            }
+        }
         {
             size_t mp = cmd.find(L"--meeting-record");
             if (mp != std::wstring::npos) {
@@ -3777,6 +4158,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     }
 
     if (selfTest) return RunSelfTest();
+    if (!renderPillPath.empty()) return RenderPillSheet(renderPillPath);
+    if (!renderUiDir.empty()) {
+        if (!RegisterClasses()) return 1;
+        return RenderUiPages(renderUiDir);
+    }
 
     if (!g_transcribeMode && !checkMode && !uiTest && !meetingTest && !annotTest && !mcpMode && g_cfg.historyDays > 0) {
         int dropped = PruneHistory(g_cfg.historyDays);
@@ -3791,9 +4177,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     if (!RegisterClasses()) return 1;
     g_hwnd = CreateWindowExW(0, kMainClass, kAppName, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
     if (!g_hwnd) return 1;
-    g_overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE, kOverClass, L"",
-                                WS_POPUP, 0, 0, 340, 72, nullptr, nullptr, hInst, nullptr);
-    if (g_overlay) SetLayeredWindowAttributes(g_overlay, 0, 255, LWA_ALPHA);
+    g_overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                                kOverClass, L"", WS_POPUP, 0, 0, kPillW, kPillH, nullptr, nullptr, hInst, nullptr);
 
     bool sapiFailed = false;
     if (!uiTest && !(g_transcribeMode && g_cfg.neuralEngine)) sapiFailed = !InitSapi();

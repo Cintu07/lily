@@ -13,13 +13,13 @@ you need windows 10 or 11, a microphone set as the default device, and a speech 
 3. hold `F9`, speak, and let go. the text is pasted at the cursor.
 4. press `Esc` while holding `F9` to throw it away.
 
-while you talk, a small pill slides up at the bottom of the screen with a level meter and your live words. a green tick means the paste landed. a red slashed mic means lily heard nothing.
+while you talk, a small capsule drops in at the top of the screen. it is a dot matrix wave that follows your voice, with the loudest part in the middle and older sound spreading outward. a sweep runs across it while the text is worked out. a green tick means the paste landed. a red cross, with a short shake, means lily heard nothing. clicks pass through the bar. meetings turn the dots red. the settings page can move the bar to the bottom. the preview button on the dictate page plays the whole sequence without a mic.
 
 `Ctrl+Alt+V` pastes the last dictation again. `Ctrl+Alt+M` starts or stops a meeting. `Ctrl+Alt+A` opens annotate. the tray menu has the same actions, plus a switch for tap to talk, where one press starts and the next press stops.
 
 double click the tray icon to open the main window. it has six pages. they are dictate, history, output, engines, meetings, and settings. the settings page captures a new hotkey, can start lily when you sign in, and saves everything back to `lily.ini`, so you only edit the file by hand if you want to.
 
-every dictation is appended to `history.txt` next to the exe with a timestamp in front of it. the history page searches that file. set `history_days` to drop older lines on start. the file is plain text.
+every dictation is appended to `history.txt` next to the exe with a timestamp in front of it. the history page lists dictations newest first, filters as you type, and copies or deletes the selected row. set `history_days` to drop older lines on start. the file is plain text.
 
 ## engines
 
@@ -118,6 +118,12 @@ lily.exe --selftest
 runs the text pipeline, search, parsers, speech detection, and file helpers against fixed inputs. it opens no window and no audio device. ci runs it on every push.
 
 ```
+lily.exe --render-pill bar.bmp
+lily.exe --render-ui folder
+```
+draw the bar states and every settings page to image files without showing anything. the settings window is created far outside every monitor for this. that is how the interface gets checked on a machine with no screen to spare and no microphone to speak into, which includes the ci runner, though ci does not render it today.
+
+```
 lily.exe mcp
 ```
 starts the mcp server described below.
@@ -140,6 +146,7 @@ starts the mcp server described below.
 | `spoken_punctuation` | `1` | turn the words period, comma, question mark, and new line into the real things. |
 | `remove_fillers` | `1` | drop standalone um and uh. |
 | `smart_capitalize` | `1` | capitalize sentence starts and the word i. |
+| `pill_position` | `top` | `top` or `bottom`. where the capsule appears. |
 | `start_with_windows` | `0` | add lily to the per user run key. the settings page writes it. |
 | `history_days` | `0` | drop history lines older than this many days on start. 0 keeps everything. |
 | `api_enabled` | `1` | run the local http api described below. |
