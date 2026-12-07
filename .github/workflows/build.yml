@@ -15,10 +15,23 @@ jobs:
       - name: Fetch sherpa-onnx header and runtime
         shell: pwsh
         run: .\fetch-neural.ps1 -RuntimeOnly
-      - name: Build Lily
+      - name: Build lily
         shell: pwsh
         run: .\build.ps1
+      - name: Selftest
+        shell: pwsh
+        run: |
+          .\lily.exe --selftest | Tee-Object -FilePath selftest.txt
+          if ($LASTEXITCODE -ne 0) { throw "selftest failed ($LASTEXITCODE)" }
       - name: Smoke check
         shell: pwsh
         continue-on-error: true
         run: .\lily.exe --check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lily-windows-x64
+          path: |
+            lily.exe
+            lily.ico
+            install.ps1
+            fetch-neural.ps1
