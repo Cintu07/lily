@@ -43,7 +43,7 @@ the main shortcut has three modes. hold to talk, tap to start and tap again to s
 
 `Ctrl+Alt+V` pastes the last dictation again, `Ctrl+Alt+M` starts or stops a meeting and `Ctrl+Alt+A` opens annotate. each letter can be changed. while you record a new key, every key goes to lily and nothing reaches the app underneath, so the recording ends when the window loses focus, when you close it, and after eight seconds.
 
-pick a microphone by name. lily skips a bluetooth headset that would drop to call quality and uses another mic. keep the mic ready opens the device ahead of time, so dictation starts at once and the first word is never clipped. windows shows the mic as in use while that is on. a soft chime or a click can mark the start, the paste and an empty result. the speakers can mute while you talk.
+pick a microphone by name. lily skips a bluetooth headset that would drop to call quality and uses another mic. keep the mic ready opens the device ahead of time, so the neural engine starts at once and the first word is never clipped. windows shows the mic as in use while that is on, and sapi manages its own input and ignores it. the microphone choice applies to both engines. a soft chime or a click can mark the start, the paste and an empty result. the speakers can mute while you talk.
 
 in terminals lily pastes with `Ctrl+Shift+V`, because `Ctrl+V` does nothing there. windows terminal, cmd, powershell, wezterm, alacritty and a few others are recognised.
 
@@ -174,6 +174,8 @@ lily.exe --ui-test
 ```
 the first runs the text steps, the key state machines, history lines, meeting files, search and parsers against fixed inputs, 65 checks, with no window and no audio device. the second opens the real settings window far outside every monitor and drives it with synthetic clicks, typed text and key presses, 31 checks, and times one frame. it writes to a scratch ini and never touches yours.
 
+`test-mcp.ps1` starts the mcp server on a made up meeting in a scratch folder, asks it for chapters, saves a summary through `set_summary`, and checks the file.
+
 ```
 lily.exe --render-pill bar.bmp
 lily.exe --render-ui folder
@@ -266,7 +268,7 @@ the fetch script downloads the sherpa-onnx runtime into `sherpa\` and a model in
 
 to install for your user, run `install.ps1`. it copies the exe, the neural files, and a start menu shortcut into `%LOCALAPPDATA%\lily`. `install.ps1 -Uninstall` removes all of it, including history and settings.
 
-every push builds on a windows runner, runs `--selftest` and `--ui-test`, and uploads the exe as a build artifact.
+every push builds on a windows runner, runs `--selftest`, `--ui-test` and `test-mcp.ps1`, and uploads the exe as a build artifact.
 
 the sherpa-onnx header in `sherpa\c-api.h` comes from the sherpa-onnx project at k2-fsa, apache 2.0.
 

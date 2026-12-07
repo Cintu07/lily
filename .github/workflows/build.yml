@@ -29,6 +29,9 @@ jobs:
         run: |
           .\lily.exe --ui-test | Tee-Object -FilePath uitest.txt
           if ($LASTEXITCODE -ne 0) { throw "ui-test failed ($LASTEXITCODE)" }
+      - name: MCP test
+        shell: pwsh
+        run: .\test-mcp.ps1
       - name: Smoke check
         shell: pwsh
         continue-on-error: true

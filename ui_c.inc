@@ -122,13 +122,13 @@ static void RowsGeneral() {
         for (auto& m : g_mics) o.push_back(m.name);
         Choice(IC_MIC, L"Microphone", g_cfg.micName.empty() && !g_defaultMic.empty() ? L"Using " + g_defaultMic + L"." : L"Where your voice comes in.", o,
                []() { if (g_cfg.micName.empty()) return 0; for (size_t i = 0; i < g_mics.size(); i++) if (_wcsicmp(g_mics[i].name.c_str(), g_cfg.micName.c_str()) == 0) return (int)i + 1; return 0; },
-               [](int i) { g_cfg.micName = (i <= 0 || i > (int)g_mics.size()) ? L"" : g_mics[(size_t)i - 1].name; if (g_waveIn && !g_micCapturing) { CloseWave(); ApplyMicWarm(); } });
+               [](int i) { g_cfg.micName = (i <= 0 || i > (int)g_mics.size()) ? L"" : g_mics[(size_t)i - 1].name; if (g_waveIn && !g_micCapturing) { CloseWave(); ApplyMicWarm(); } SapiApplyMic(); });
     }
-    Toggle(IC_BOLT, L"Keep the mic ready", L"Starts instantly and never clips the first word. Windows shows the mic as in use.", &g_cfg.keepMicWarm, []() { ApplyMicWarm(); });
+    Toggle(IC_BOLT, L"Keep the mic ready", L"Opens the mic ahead of time so the neural engine starts at once and keeps the first word. Windows shows the mic as in use.", &g_cfg.keepMicWarm, []() { ApplyMicWarm(); });
     Toggle(IC_POWER, L"Launch at login", L"Start lily with Windows. It waits in the tray until you press the shortcut.", &g_cfg.startWithWindows,
            []() { SetStartWithWindows(g_cfg.startWithWindows); });
     Advanced(PG_GENERAL);
-    Toggle(IC_HEADSET, L"Avoid Bluetooth headsets", L"Use another mic when your headset would drop to call quality.", &g_cfg.avoidBluetooth);
+    Toggle(IC_HEADSET, L"Avoid Bluetooth headsets", L"Use another mic when your headset would drop to call quality.", &g_cfg.avoidBluetooth, []() { SapiApplyMic(); });
     Toggle(IC_TERMINAL, L"Paste with Ctrl+Shift+V in terminals", L"Terminals ignore Ctrl+V. lily switches by itself.", &g_cfg.terminalPaste);
     Toggle(IC_COPY, L"Restore the clipboard", L"Puts back what you had copied once the text is pasted.", &g_cfg.restoreClip);
     Toggle(IC_DOC, L"Add a trailing space", L"Keeps the next word from sticking to the last one.", &g_cfg.appendSpace);

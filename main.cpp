@@ -1198,6 +1198,44 @@ static bool SelectRecognizerByLanguage(const std::string& lang, std::wstring& ou
     }
     return false;
 }
+static std::wstring DefaultCaptureName();
+static bool IsBluetoothName(const std::wstring& n);
+// sapi opens its own audio input. this finds the token for the microphone chosen in settings, or a
+// non bluetooth one when the default is a headset, and returns null when the system default is fine
+static ISpObjectToken* FindSapiMic() {
+    ISpObjectToken* found = nullptr;
+    ISpObjectTokenCategory* cat = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_SpObjectTokenCategory, nullptr, CLSCTX_ALL, IID_ISpObjectTokenCategory, (void**)&cat)) || !cat) return nullptr;
+    IEnumSpObjectTokens* en = nullptr;
+    if (SUCCEEDED(cat->SetId(SPCAT_AUDIOIN, FALSE)) && SUCCEEDED(cat->EnumTokens(nullptr, nullptr, &en)) && en) {
+        ULONG n = 0;
+        en->GetCount(&n);
+        bool dodge = g_cfg.micName.empty() && g_cfg.avoidBluetooth && IsBluetoothName(DefaultCaptureName());
+        std::wstring want = LowerW(g_cfg.micName);
+        for (ULONG i = 0; i < n && !found; i++) {
+            ISpObjectToken* tok = nullptr;
+            if (FAILED(en->Item(i, &tok)) || !tok) continue;
+            LPWSTR nm = nullptr;
+            std::wstring name;
+            if (SUCCEEDED(tok->GetStringValue(nullptr, &nm)) && nm) { name = nm; CoTaskMemFree(nm); }
+            std::wstring low = LowerW(name);
+            bool match = false;
+            if (!want.empty()) match = !low.empty() && (low.find(want) != std::wstring::npos || want.find(low) != std::wstring::npos);
+            else if (dodge) match = !name.empty() && !IsBluetoothName(name);
+            if (match) found = tok; else tok->Release();
+        }
+        en->Release();
+    }
+    cat->Release();
+    return found;
+}
+static void SapiApplyMic() {
+    if (!g_rec || g_transcribeMode || g_listening) return;
+    ISpObjectToken* tok = FindSapiMic();
+    HRESULT hr = g_rec->SetInput(tok, TRUE);
+    if (tok) tok->Release();
+    if (FAILED(hr)) { LogHr("SetInput(microphone)", hr); g_rec->SetInput(nullptr, TRUE); }
+}
 static bool InitSapi() {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) { LogHr("CoInitializeEx", hr); return false; }
@@ -1232,7 +1270,10 @@ static bool InitSapi() {
         hr = g_rec->SetInput(g_fileStream, TRUE);
         if (FAILED(hr)) { LogHr("SetInput(file)", hr); return false; }
     } else {
-        hr = g_rec->SetInput(nullptr, TRUE); // default microphone
+        ISpObjectToken* micTok = FindSapiMic();
+        hr = g_rec->SetInput(micTok, TRUE); // the chosen microphone, or the default one when none is chosen
+        if (micTok) micTok->Release();
+        if (FAILED(hr)) hr = g_rec->SetInput(nullptr, TRUE);
         if (FAILED(hr)) { LogHr("SetInput(default mic)", hr); return false; }
     }
 
@@ -3705,8 +3746,8 @@ static void AddTray() {
     g_nid.uCallbackMessage = WM_TRAY;
     // Prefer our own icon (dark tile + recording dot) shipped beside the exe.
     std::wstring icoPath = g_cfg.exeDir + L"\\lily.ico";
-    g_nid.hIcon = (HICON)LoadImageW(nullptr, icoPath.c_str(), IMAGE_ICON, 32, 32,
-                                    LR_LOADFROMFILE | LR_DEFAULTSIZE);
+    g_nid.hIcon = (HICON)LoadImageW(nullptr, icoPath.c_str(), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                    LR_LOADFROMFILE);
     if (!g_nid.hIcon)
         g_nid.hIcon = LoadIconW(nullptr, (LPCWSTR)(uintptr_t)32512); // IDI_APPLICATION
     _snwprintf_s(g_nid.szTip, 128, _TRUNCATE, g_cfg.tapMode ? L"lily - tap %s to talk" : L"lily - hold %s to talk", VkLabel(g_cfg.hotkeyVk).c_str());
@@ -3991,6 +4032,11 @@ static bool RegisterClasses() {
     WNDCLASSEXW mc{};
     mc.cbSize = sizeof(mc); mc.lpfnWndProc = MainUiProc; mc.hInstance = g_hInst;
     mc.hbrBackground = CreateSolidBrush(g_P.page); mc.lpszClassName = L"LilySettingsWindow";
+    {   // the blossom icon next to the exe, at the sizes the title bar and the task switcher ask for
+        std::wstring ico = g_cfg.exeDir + L"\\lily.ico";
+        mc.hIcon = (HICON)LoadImageW(nullptr, ico.c_str(), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_LOADFROMFILE);
+        mc.hIconSm = (HICON)LoadImageW(nullptr, ico.c_str(), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE);
+    }
     if (!RegisterClassExW(&mc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     return true;
 }
