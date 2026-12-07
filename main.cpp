@@ -18,6 +18,7 @@
 #include <cwctype>
 #include <ctime>
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <iostream>
 #include <fcntl.h>
@@ -95,6 +96,8 @@ struct Config {
     bool neuralEngine = false; // engine=neural -> sherpa-onnx Whisper instead of SAPI
     std::wstring ffmpegPath; // empty = auto (next to exe, then PATH)
     std::string neuralLanguage = "en";
+    std::string language; // empty/auto = system default recognizer; e.g. en-US, es-ES, de-DE
+    std::string grammar = "basic"; // raw | basic | polished transcript cleanup
     int  neuralThreads = 2;
     std::wstring neuralModelDir;
     std::wstring exeDir, configPath, historyPath, logPath, replacementsPath, vocabPath, meetingsDir, apiTokenPath;
@@ -281,6 +284,37 @@ static std::wstring SmartCaps(std::wstring s) {
     return s;
 }
 static std::wstring RunScriptStep(const std::wstring& text);
+static std::wstring PolishGrammar(std::wstring text) {
+    const wchar_t* drop[] = {L"you know", L"i mean", L"basically", L"literally"};
+    for (auto* p : drop) ReplacePhraseInsensitive(text, p, L"");
+    // drop a word when the previous word is the same word ("the the")
+    std::wstring out;
+    std::wstring prevKey;
+    size_t i = 0;
+    while (i < text.size()) {
+        size_t sep0 = i;
+        while (i < text.size() && iswspace(text[i])) i++;
+        std::wstring sep = text.substr(sep0, i - sep0);
+        if (i >= text.size()) { out += sep; break; }
+        size_t w0 = i;
+        while (i < text.size() && !iswspace(text[i])) i++;
+        std::wstring word = text.substr(w0, i - w0);
+        std::wstring key = LowerW(word);
+        while (!key.empty() && wcschr(L".,?!;:", key.back())) key.pop_back();
+        bool alphaKey = key.size() >= 2;
+        for (wchar_t c : key) if (!iswalpha(c)) alphaKey = false;
+        if (alphaKey && !prevKey.empty() && key == prevKey) continue;
+        out += sep + word;
+        if (alphaKey) prevKey = key;
+    }
+    text = TrimW(out);
+    if (!text.empty()) {
+        wchar_t last = text.back();
+        if (iswalpha(last) || iswdigit(last)) text += L".";
+        else if (last == L',') text.back() = L'.';
+    }
+    return text;
+}
 static std::wstring ApplyPipeline(const std::wstring& input) {
     std::wstring text = input;
     ApplyReplacementFile(text, g_cfg.replacementsPath);
@@ -288,7 +322,9 @@ static std::wstring ApplyPipeline(const std::wstring& input) {
     std::wstring fore = ForegroundExeName();
     if (!fore.empty())
         ApplyReplacementFile(text, g_cfg.exeDir + L"\\replacements-" + fore + L".txt");
-    if (g_cfg.spokenPunct) {
+    std::string grammarMode = g_cfg.grammar.empty() ? "basic" : LowerW(Wide(g_cfg.grammar)) == L"raw" ? "raw"
+                              : LowerW(Wide(g_cfg.grammar)) == L"polished" ? "polished" : "basic";
+    if (g_cfg.spokenPunct && grammarMode != "raw") {
         struct { const wchar_t* from; const wchar_t* to; } sp[] = {
             {L" new paragraph", L"\n"}, {L" paragraph break", L"\n"}, {L" new line", L"\n"},
             {L" question mark", L"? "}, {L" exclamation mark", L"! "}, {L" exclamation point", L"! "},
@@ -300,12 +336,13 @@ static std::wstring ApplyPipeline(const std::wstring& input) {
         };
         for (auto& e : sp) ReplacePhraseInsensitive(text, e.from, e.to);
     }
-    if (g_cfg.removeFillers) {
+    if (g_cfg.removeFillers && grammarMode != "raw") {
         const wchar_t* fillers[] = {L"umm", L"uhm", L"erm", L"uh", L"um", L"er"};
         for (auto* f : fillers) ReplacePhraseInsensitive(text, f, L"");
     }
     text = CleanupSpacing(text);
-    if (g_cfg.smartCaps) text = SmartCaps(text);
+    if (g_cfg.smartCaps && grammarMode != "raw") text = SmartCaps(text);
+    if (grammarMode == "polished") text = PolishGrammar(text);
     text = RunScriptStep(text);
     return TrimW(text);
 }
@@ -404,6 +441,12 @@ static void LoadConfig() {
                 "; models\\sherpa-whisper-tiny.en;\n"
                 "; heavier RAM, far better accuracy/languages)\n"
                 "engine=sapi\n"
+                "; recognition language: empty or auto = system default, else a code\n"
+                "; such as en-US, es-ES, de-DE, hi-IN (applies on restart for SAPI)\n"
+                "; language=\n"
+                "; transcript grammar: raw (words as recognized), basic (default\n"
+                "; cleanup), or polished (basic plus repeated word and filler fixes)\n"
+                "grammar=basic\n"
                 "; neural_threads=2\n"
                 "; neural_language=en\n"
                 "; local API: authenticated HTTP on 127.0.0.1 (token in lily-token.txt)\n"
@@ -444,6 +487,8 @@ static void LoadConfig() {
         else if (key == "neural_model_dir")  g_cfg.neuralModelDir = Wide(val);
         else if (key == "neural_threads")    g_cfg.neuralThreads = atoi(val.c_str());
         else if (key == "neural_language")   g_cfg.neuralLanguage = val;
+        else if (key == "language")          g_cfg.language     = val;
+        else if (key == "grammar")           g_cfg.grammar      = val;
         else if (key == "ffmpeg_path")       g_cfg.ffmpegPath   = Wide(val);
     }
     fclose(f);
@@ -583,6 +628,95 @@ static void ReleaseSapi() {
     if (!g_decodeTemp.empty()) { DeleteFileW(g_decodeTemp.c_str()); g_decodeTemp.clear(); }
 }
 static bool DecodeToWav16k(const std::wstring& input, std::wstring& wavPath, std::wstring& tempPath);
+// Pick a recognizer token for a language code such as en-US or es-ES.
+// Prefers the desktop engine token over the OneCore shell token when both match.
+static bool SelectRecognizerByLanguage(const std::string& lang, std::wstring& outId) {
+    if (lang.empty() || lang == "auto") return false;
+    struct Loc { const char* code; int lcid; };
+    static const Loc kLocs[] = {
+        {"en-US",1033},{"en-GB",2057},{"en",1033},{"es-ES",3082},{"es",3082},{"fr-FR",1036},{"fr",1036},
+        {"de-DE",1031},{"de",1031},{"it-IT",1040},{"it",1040},{"pt-BR",1046},{"pt-PT",2070},{"pt",1046},
+        {"ru-RU",1049},{"ru",1049},{"ar-SA",1025},{"ar",1025},{"hi-IN",1079},{"hi",1079},
+        {"ja-JP",1041},{"ja",1041},{"ko-KR",1042},{"ko",1042},{"zh-CN",2052},{"zh",2052},
+        {"nl-NL",1043},{"nl",1043},{"sv-SE",1053},{"sv",1053},{"pl-PL",1045},{"pl",1045},
+        {"tr-TR",1055},{"tr",1055},{"uk-UA",1058},{"uk",1058},{"vi-VN",1066},{"vi",1066},
+        {"th-TH",1054},{"th",1054},{"id-ID",1057},{"id",1057},{"he-IL",1037},{"he",1037},
+        {"el-GR",1032},{"el",1032},{"cs-CZ",1029},{"cs",1029},{"da-DK",1030},{"da",1030},
+        {"fi-FI",1035},{"fi",1035},{"nb-NO",1044},{"no",1044},{"hu-HU",1038},{"hu",1038},
+        {"ro-RO",1048},{"ro",1048},{"bg-BG",1026},{"hr-HR",1050},{"sk-SK",1051},{"sl-SI",1060},
+        {"et-EE",1061},{"lv-LV",1062},{"lt-LT",1063},
+    };
+    std::string low = lang;
+    for (auto& c : low) c = (char)tolower((unsigned char)c);
+    std::string primary = low.substr(0, 2);
+    int lcid = 0;
+    for (auto& e : kLocs) {
+        std::string code = e.code;
+        for (auto& c : code) c = (char)tolower((unsigned char)c);
+        if (code == low) { lcid = e.lcid; break; }
+    }
+    if (!lcid) for (auto& e : kLocs) if (std::string(e.code).substr(0, 2) == primary) { lcid = e.lcid; break; }
+    ISpObjectTokenCategory* cat = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_SpObjectTokenCategory, nullptr, CLSCTX_ALL,
+                                  IID_ISpObjectTokenCategory, (void**)&cat);
+    if (FAILED(hr) || !cat) return false;
+    hr = cat->SetId(SPCAT_RECOGNIZERS, FALSE);
+    IEnumSpObjectTokens* en = nullptr;
+    if (SUCCEEDED(hr)) hr = cat->EnumTokens(nullptr, nullptr, &en);
+    cat->Release();
+    if (FAILED(hr) || !en) return false;
+    std::wstring wantId = Wide(low);
+    std::wstring wantPrimary = Wide(primary);
+    std::wstring wantLcid = std::to_wstring(lcid);
+    ISpObjectToken* candidate = nullptr;
+    std::wstring candidateId;
+    bool done = false;
+    while (!done) {
+        ISpObjectToken* tok = nullptr;
+        ULONG fetched = 0;
+        if (en->Next(1, &tok, &fetched) != S_OK || !fetched || !tok) break;
+        LPWSTR id = nullptr;
+        tok->GetId(&id);
+        std::wstring idW = id ? id : L"";
+        LPWSTR attr = nullptr;
+        tok->GetStringValue(L"Language", &attr);
+        std::wstring attrW = attr ? attr : L"";
+        if (attr) CoTaskMemFree(attr);
+        std::wstring idLow = LowerW(idW);
+        bool match = (lcid && attrW == wantLcid) ||
+                     idLow.find(wantId) != std::wstring::npos ||
+                     (!lcid && idLow.find(wantPrimary) != std::wstring::npos) ||
+                     (lcid && idLow.find(wantLcid) != std::wstring::npos);
+        if (match) {
+            bool preferred = idLow.find(L"-80-") != std::wstring::npos &&
+                             idLow.find(L"winmo") == std::wstring::npos;
+            if (preferred) {
+                g_rec->SetRecognizer(tok);
+                outId = idW;
+                if (candidate) candidate->Release();
+                tok->Release();
+                done = true;
+                break;
+            }
+            if (!candidate) {
+                candidate = tok;
+                candidateId = idW;
+                tok->AddRef();
+            }
+        }
+        tok->Release();
+        if (id) CoTaskMemFree(id);
+    }
+    en->Release();
+    if (done) return true;
+    if (candidate) {
+        g_rec->SetRecognizer(candidate);
+        outId = candidateId;
+        candidate->Release();
+        return true;
+    }
+    return false;
+}
 static bool InitSapi() {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) { LogHr("CoInitializeEx", hr); return false; }
@@ -591,8 +725,9 @@ static bool InitSapi() {
     if (FAILED(hr)) { LogHr("create recognizer", hr); return false; }
 
     // A fresh in-proc recognizer binds the system-default engine; read its
-    // token id back for logging / --check.
-    {
+    // token id back for logging / --check. A configured language wins when
+    // a matching token exists on this machine.
+    if (!SelectRecognizerByLanguage(g_cfg.language, g_recognizerId)) {
         ISpObjectToken* tok = nullptr;
         if (SUCCEEDED(g_rec->GetRecognizer(&tok)) && tok) {
             g_rec->SetRecognizer(tok);
@@ -2199,7 +2334,21 @@ enum UiId : UINT {
     IDC_ENGSAPI, IDC_ENGNEURAL, IDC_FETCHNEURAL, IDC_OPENMODELS,
     IDC_MEETINGBTN, IDC_OPENMEET, IDC_MEETLIST,
     IDC_CAPTURE, IDC_API, IDC_APIPORT, IDC_SAVE,
+    IDC_LANG, IDC_GRAMMAR,
 };
+struct LangOpt { const wchar_t* label; const char* code; };
+static const LangOpt kLangOpts[] = {
+    {L"Auto (system default)", ""}, {L"English (US)", "en-US"}, {L"English (UK)", "en-GB"},
+    {L"Spanish", "es-ES"}, {L"French", "fr-FR"}, {L"German", "de-DE"}, {L"Italian", "it-IT"},
+    {L"Portuguese", "pt-BR"}, {L"Russian", "ru-RU"}, {L"Arabic", "ar-SA"}, {L"Hindi", "hi-IN"},
+    {L"Japanese", "ja-JP"}, {L"Korean", "ko-KR"}, {L"Chinese", "zh-CN"}, {L"Dutch", "nl-NL"},
+    {L"Swedish", "sv-SE"}, {L"Polish", "pl-PL"}, {L"Turkish", "tr-TR"}, {L"Ukrainian", "uk-UA"},
+    {L"Vietnamese", "vi-VN"}, {L"Thai", "th-TH"}, {L"Indonesian", "id-ID"}, {L"Hebrew", "he-IL"},
+    {L"Greek", "el-GR"}, {L"Czech", "cs-CZ"}, {L"Danish", "da-DK"}, {L"Finnish", "fi-FI"},
+    {L"Norwegian", "nb-NO"}, {L"Hungarian", "hu-HU"}, {L"Romanian", "ro-RO"},
+};
+static const wchar_t* kGrammarLabels[] = {L"Raw transcript", L"Basic cleanup (default)", L"Polished grammar"};
+static const char* kGrammarCodes[] = {"raw", "basic", "polished"};
 static std::wstring HotkeyName(int vk) {
     if (vk >= VK_F1 && vk <= VK_F12) return L"F" + std::to_wstring(vk - VK_F1 + 1);
     struct { int vk; const wchar_t* name; } m[] = {
@@ -2278,6 +2427,20 @@ static void SyncControlsFromCfg() {
     }
     HWND meet = GetDlgItem(g_mainWnd, IDC_MEETINGBTN);
     if (meet) SetWindowTextW(meet, g_meetingRec ? L"Stop meeting" : L"Start meeting");
+    HWND lang = GetDlgItem(g_mainWnd, IDC_LANG);
+    if (lang) {
+        int sel = 0;
+        for (int i = 0; i < (int)(sizeof(kLangOpts) / sizeof(kLangOpts[0])); i++)
+            if (g_cfg.language == kLangOpts[i].code) { sel = i; break; }
+        SendMessageW(lang, CB_SETCURSEL, sel, 0);
+    }
+    HWND gr = GetDlgItem(g_mainWnd, IDC_GRAMMAR);
+    if (gr) {
+        int sel = 1;
+        for (int i = 0; i < 3; i++)
+            if (g_cfg.grammar == kGrammarCodes[i]) { sel = i; break; }
+        SendMessageW(gr, CB_SETCURSEL, sel, 0);
+    }
 }
 static void GatherControlsToCfg() {
     if (!g_mainWnd) return;
@@ -2298,6 +2461,27 @@ static void GatherControlsToCfg() {
         GetWindowTextW(port, b, 32);
         int v = _wtoi(b);
         if (v >= 1024 && v <= 65535) g_cfg.apiPort = v;
+    }
+    HWND lang = GetDlgItem(g_mainWnd, IDC_LANG);
+    if (lang) {
+        LRESULT sel = SendMessageW(lang, CB_GETCURSEL, 0, 0);
+        if (sel >= 0 && sel < (LRESULT)(sizeof(kLangOpts) / sizeof(kLangOpts[0]))) {
+            g_cfg.language = kLangOpts[sel].code;
+            std::string primary = g_cfg.language.substr(0, 2);
+            if (!primary.empty() && primary != g_cfg.neuralLanguage) {
+                g_cfg.neuralLanguage = primary;
+                if (g_neuralRec) {
+                    if (g_sherpa.destroyRec) g_sherpa.destroyRec(g_neuralRec);
+                    g_neuralRec = nullptr;
+                    g_neuralTried = false;
+                }
+            }
+        }
+    }
+    HWND gr = GetDlgItem(g_mainWnd, IDC_GRAMMAR);
+    if (gr) {
+        LRESULT sel = SendMessageW(gr, CB_GETCURSEL, 0, 0);
+        if (sel >= 0 && sel < 3) g_cfg.grammar = kGrammarCodes[sel];
     }
     HWND script = GetDlgItem(g_mainWnd, IDC_SCRIPTEDIT);
     if (script) {
@@ -2359,6 +2543,66 @@ static void UiCard(HDC hdc, int x, int y, int w, int h) {
     DeleteObject(pen);
     DeleteObject(rgn);
 }
+static void DrawNavIcon(HDC hdc, int index, int x, int y, COLORREF color) {
+    HPEN pen = CreatePen(PS_SOLID, 2, color);
+    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    switch (index) {
+    case 0: // microphone
+        RoundRect(hdc, x + 6, y, x + 16, y + 18, 8, 8);
+        Arc(hdc, x + 2, y + 8, x + 20, y + 26, x + 2, y + 17, x + 20, y + 17);
+        LineTo(hdc, x + 11, y + 24);
+        LineTo(hdc, x + 11, y + 28);
+        break;
+    case 1: // clock
+        Ellipse(hdc, x + 1, y + 1, x + 21, y + 21);
+        LineTo(hdc, x + 11, y + 11);
+        LineTo(hdc, x + 11, y + 6);
+        MoveToEx(hdc, x + 11, y + 11, nullptr);
+        LineTo(hdc, x + 15, y + 13);
+        break;
+    case 2: // sliders
+        for (int i = 0; i < 3; i++) {
+            int yy = y + 4 + i * 7;
+            MoveToEx(hdc, x, yy, nullptr);
+            LineTo(hdc, x + 22, yy);
+            int kx = x + 5 + (i * 6) % 13;
+            Ellipse(hdc, kx - 3, yy - 3, kx + 3, yy + 3);
+        }
+        break;
+    case 3: // chip
+        RoundRect(hdc, x + 5, y + 5, x + 17, y + 17, 3, 3);
+        for (int i = 0; i < 3; i++) {
+            int p = x + 8 + i * 3;
+            MoveToEx(hdc, p, y + 5, nullptr); LineTo(hdc, p, y + 1);
+            MoveToEx(hdc, p, y + 17, nullptr); LineTo(hdc, p, y + 21);
+            MoveToEx(hdc, x + 5, p, nullptr); LineTo(hdc, x + 1, p);
+            MoveToEx(hdc, x + 17, p, nullptr); LineTo(hdc, x + 21, p);
+        }
+        break;
+    case 4: // people
+        Ellipse(hdc, x + 3, y + 2, x + 11, y + 10);
+        Arc(hdc, x + 1, y + 10, x + 13, y + 22, x + 1, y + 16, x + 13, y + 16);
+        Ellipse(hdc, x + 12, y + 4, x + 18, y + 10);
+        Arc(hdc, x + 11, y + 11, x + 21, y + 21, x + 11, y + 16, x + 21, y + 16);
+        break;
+    default: // gear
+        Ellipse(hdc, x + 7, y + 7, x + 15, y + 15);
+        for (int i = 0; i < 6; i++) {
+            double a = i * 3.14159265 / 3.0;
+            int x1 = x + 11 + (int)(5 * cos(a));
+            int y1 = y + 11 + (int)(5 * sin(a));
+            int x2 = x + 11 + (int)(10 * cos(a));
+            int y2 = y + 11 + (int)(10 * sin(a));
+            MoveToEx(hdc, x1, y1, nullptr);
+            LineTo(hdc, x2, y2);
+        }
+        break;
+    }
+    SelectObject(hdc, oldPen);
+    SelectObject(hdc, oldBrush);
+    DeleteObject(pen);
+}
 static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -2390,11 +2634,19 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MakeUiCtrl(hwnd, L"BUTTON", L"Open replacements.txt", BS_OWNERDRAW, 262, 356, 260, 44, IDC_OPENREPL, 2);
         MakeUiCtrl(hwnd, L"BUTTON", L"Open vocabulary.txt", BS_OWNERDRAW, 542, 356, 240, 44, IDC_OPENVOCAB, 2);
         MakeUiCtrl(hwnd, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 262, 466, 688, 32, IDC_SCRIPTEDIT, 2);
+        if (HWND gr = MakeUiCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 262, 548, 320, 120, IDC_GRAMMAR, 2)) {
+            for (auto* label : kGrammarLabels) SendMessageW(gr, CB_ADDSTRING, 0, (LPARAM)label);
+            SendMessageW(gr, CB_SETCURSEL, 1, 0);
+        }
         // page 3: engines
         MakeUiCtrl(hwnd, L"BUTTON", L"SAPI (Windows built in, tiny footprint)", BS_AUTORADIOBUTTON | WS_GROUP, 262, 150, 560, 30, IDC_ENGSAPI, 3);
         MakeUiCtrl(hwnd, L"BUTTON", L"Neural Whisper (sherpa-onnx, loads on first use)", BS_AUTORADIOBUTTON, 262, 190, 640, 30, IDC_ENGNEURAL, 3);
-        MakeUiCtrl(hwnd, L"BUTTON", L"Download neural files", BS_OWNERDRAW, 262, 362, 280, 46, IDC_FETCHNEURAL, 3);
-        MakeUiCtrl(hwnd, L"BUTTON", L"Open models folder", BS_OWNERDRAW, 562, 362, 230, 46, IDC_OPENMODELS, 3);
+        if (HWND lang = MakeUiCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 262, 262, 440, 300, IDC_LANG, 3)) {
+            for (auto& o : kLangOpts) SendMessageW(lang, CB_ADDSTRING, 0, (LPARAM)o.label);
+            SendMessageW(lang, CB_SETCURSEL, 0, 0);
+        }
+        MakeUiCtrl(hwnd, L"BUTTON", L"Download neural files", BS_OWNERDRAW, 262, 452, 280, 46, IDC_FETCHNEURAL, 3);
+        MakeUiCtrl(hwnd, L"BUTTON", L"Open models folder", BS_OWNERDRAW, 562, 452, 230, 46, IDC_OPENMODELS, 3);
         // page 4: meetings
         MakeUiCtrl(hwnd, L"BUTTON", L"Start meeting", BS_OWNERDRAW, 262, 140, 280, 48, IDC_MEETINGBTN, 4);
         MakeUiCtrl(hwnd, L"BUTTON", L"Open meetings folder", BS_OWNERDRAW, 562, 140, 250, 48, IDC_OPENMEET, 4);
@@ -2414,15 +2666,22 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HBRUSH bg = CreateSolidBrush(RGB(27, 27, 33));
         FillRect(hdc, &rc, bg);
         DeleteObject(bg);
-        HBRUSH side = CreateSolidBrush(RGB(20, 20, 25));
-        RECT sr{0, 0, 222, rc.bottom};
-        FillRect(hdc, &sr, side);
-        DeleteObject(side);
-        HBRUSH dot = CreateSolidBrush(RGB(255, 45, 61));
-        HGDIOBJ oldDot = SelectObject(hdc, dot);
-        Ellipse(hdc, 28, 36, 46, 54);
-        SelectObject(hdc, oldDot);
-        DeleteObject(dot);
+        for (int sx = 0; sx < 222; sx += 4) {
+            int shade = 18 + (sx * 10) / 222;
+            HBRUSH strip = CreateSolidBrush(RGB(shade, shade, shade + 6));
+            RECT one{sx, 0, std::min(sx + 4, 222), rc.bottom};
+            FillRect(hdc, &one, strip);
+            DeleteObject(strip);
+        }
+        {
+            HRGN tile = CreateRoundRectRgn(28, 30, 60, 62, 10, 10);
+            HBRUSH tileFill = CreateSolidBrush(RGB(230, 48, 64));
+            FillRgn(hdc, tile, tileFill);
+            DeleteObject(tileFill);
+            DeleteObject(tile);
+            UiDrawText(hdc, L"l", 28, 28, 32, 34, g_uiFontTitle, RGB(255, 255, 255),
+                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
         UiDrawText(hdc, L"lily", 60, 28, 150, 40, g_uiFontTitle, RGB(240, 240, 245), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         UiDrawText(hdc, Narrow(kVersion).empty() ? L"" : (std::wstring(L"v") + kVersion + L" - local dictation"),
                    60, 68, 160, 22, g_uiFontSmall, RGB(140, 140, 152), DT_LEFT | DT_SINGLELINE);
@@ -2436,7 +2695,8 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 DeleteObject(fill);
                 DeleteObject(rgn);
             }
-            UiDrawText(hdc, nav[i], 44, y, 160, 28, g_uiFont, i == g_uiPage ? RGB(240, 240, 245) : RGB(170, 170, 182),
+            DrawNavIcon(hdc, i, 30, y + 2, i == g_uiPage ? RGB(255, 120, 130) : RGB(170, 170, 182));
+            UiDrawText(hdc, nav[i], 66, y, 130, 28, g_uiFont, i == g_uiPage ? RGB(240, 240, 245) : RGB(170, 170, 182),
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
         const wchar_t* titles[] = {L"Dictate", L"History", L"Output steps", L"Engines", L"Meetings", L"Settings"};
@@ -2457,6 +2717,16 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 (g_cfg.tapMode ? L" (tap to start and stop)" : L" (hold to talk)");
             UiDrawText(hdc, line1, 274, 130, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             UiDrawText(hdc, line2, 274, 156, 650, 26, g_uiFontSmall, RGB(160, 160, 174), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            {
+                HRGN pill = CreateRoundRectRgn(762, 132, 932, 162, 14, 14);
+                HBRUSH pillFill = CreateSolidBrush(g_listening ? RGB(122, 32, 40) : (g_enabled ? RGB(23, 58, 40) : RGB(58, 50, 30)));
+                FillRgn(hdc, pill, pillFill);
+                DeleteObject(pillFill);
+                DeleteObject(pill);
+                UiDrawText(hdc, g_listening ? L"listening" : (g_enabled ? L"ready" : L"paused"),
+                           762, 134, 170, 26, g_uiFontSmall, RGB(245, 245, 248),
+                           DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
             UiDrawText(hdc, L"Idle footprint stays small. The neural engine loads on first use and is freed back to the OS only when Lily exits.",
                        262, 400, 688, 52, g_uiFontSmall, RGB(150, 150, 162));
             UiDrawText(hdc, L"Esc while the hotkey is held throws the current dictation away. Ctrl+Alt+V pastes the last one again. Ctrl+Alt+M toggles a meeting. Ctrl+Alt+A opens annotate.",
@@ -2466,15 +2736,17 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             UiDrawText(hdc, L"replacements.txt holds one rule per line: from => to. vocabulary.txt is the same format, for names the recognizer keeps misspelling. A file called replacements-chrome.exe.txt only applies while Chrome has focus.",
                        274, 264, 652, 72, g_uiFontSmall, RGB(180, 180, 192));
             UiDrawText(hdc, L"Script step (runs last, stdin in, stdout out):", 262, 432, 688, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_SINGLELINE);
+            UiDrawText(hdc, L"Transcript grammar:", 262, 514, 300, 24, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         } else if (g_uiPage == 3) {
-            UiCard(hdc, 250, 244, 700, 96);
+            UiDrawText(hdc, L"Recognition language:", 262, 236, 500, 24, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiCard(hdc, 250, 330, 700, 96);
             std::wstring dll = g_cfg.exeDir + L"\\sherpa\\sherpa-onnx-c-api.dll";
             std::wstring enc = g_cfg.neuralModelDir + L"\\tiny.en-encoder.int8.onnx";
             std::wstring s1 = FileExistsW(dll) ? L"Runtime: sherpa-onnx DLL found." : L"Runtime: missing. Use Download neural files below.";
             std::wstring s2 = FileExistsW(enc) ? L"Model: Whisper tiny.en int8 found." : L"Model: missing. Use Download neural files below.";
-            UiDrawText(hdc, s1, 274, 258, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            UiDrawText(hdc, s2, 274, 288, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            UiDrawText(hdc, L"Model folder: " + g_cfg.neuralModelDir, 274, 318, 650, 22, g_uiFontSmall, RGB(150, 150, 162), DT_LEFT | DT_SINGLELINE);
+            UiDrawText(hdc, s1, 274, 342, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, s2, 274, 372, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, L"Model folder: " + g_cfg.neuralModelDir, 274, 402, 650, 22, g_uiFontSmall, RGB(150, 150, 162), DT_LEFT | DT_SINGLELINE);
         } else if (g_uiPage == 5) {
             UiCard(hdc, 250, 404, 700, 64);
             UiDrawText(hdc, L"API port changes need a restart. Engine, hotkey, and output settings apply right away. Save writes everything to lily.ini.",
@@ -2490,7 +2762,10 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC hdc = dis->hDC;
         RECT rc = dis->rcItem;
         HRGN rgn = CreateRoundRectRgn(rc.left, rc.top, rc.right, rc.bottom, 12, 12);
-        HBRUSH fill = CreateSolidBrush((dis->itemState & ODS_SELECTED) ? RGB(58, 58, 72) : RGB(42, 42, 52));
+        bool accent = (dis->CtlID == IDC_TESTMIC || dis->CtlID == IDC_SAVE);
+        HBRUSH fill = CreateSolidBrush((dis->itemState & ODS_SELECTED)
+                                           ? (accent ? RGB(178, 36, 50) : RGB(58, 58, 72))
+                                           : (accent ? RGB(206, 44, 58) : RGB(42, 42, 52)));
         FillRgn(hdc, rgn, fill);
         DeleteObject(fill);
         HPEN pen = CreatePen(PS_SOLID, 1, RGB(66, 66, 78));
@@ -2520,6 +2795,11 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 std::wstring path = g_cfg.meetingsDir + L"\\" + g_meetingListIds[(size_t)sel] + L".md";
                 ShellExecuteW(hwnd, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
+            return 0;
+        }
+        if ((id == IDC_LANG || id == IDC_GRAMMAR) && code == CBN_SELCHANGE) {
+            GatherControlsToCfg();
+            Log("language or grammar changed in settings");
             return 0;
         }
         if (code != BN_CLICKED) return 0;
@@ -2591,7 +2871,7 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             GatherControlsToCfg();
             SaveConfigToFile();
             Log("settings saved from main window");
-            ShowBalloon(L"settings saved to lily.ini");
+            ShowBalloon(L"Settings saved to lily.ini");
             InvalidateRect(hwnd, nullptr, FALSE);
             break;
         }
@@ -2681,7 +2961,7 @@ static void AddTray() {
 }
 static void ShowTrayMenu() {
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, IDM_OPEN_MAIN, L"open lily");
+    AppendMenuW(m, MF_STRING, IDM_OPEN_MAIN, L"Open lily");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g_enabled ? MF_CHECKED : 0), IDM_ENABLED, L"Dictation enabled (hold F9)");
     AppendMenuW(m, MF_STRING | (g_cfg.restoreClip ? MF_CHECKED : 0), IDM_RESTORE_CLIP, L"Restore clipboard after paste");
@@ -2697,7 +2977,7 @@ static void ShowTrayMenu() {
     AppendMenuW(m, MF_STRING, IDM_OPEN_HISTORY, L"Open history.txt");
     AppendMenuW(m, MF_STRING, IDM_OPEN_CONFIG, L"Open lily.ini");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, IDM_EXIT, L"exit lily");
+    AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit lily");
     POINT pt{}; GetCursorPos(&pt);
     SetForegroundWindow(g_hwnd);
     TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, g_hwnd, nullptr);
@@ -2968,7 +3248,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     if (g_overlay) SetLayeredWindowAttributes(g_overlay, 0, 255, LWA_ALPHA);
 
     bool sapiFailed = false;
-    if (!(g_transcribeMode && g_cfg.neuralEngine)) sapiFailed = !InitSapi();
+    if (!uiTest && !(g_transcribeMode && g_cfg.neuralEngine)) sapiFailed = !InitSapi();
     if (sapiFailed) {
         if (checkMode || g_testMode || g_transcribeMode || meetingTest || annotTest || uiTest) { printf("SAPI init FAILED - see lily.log\n"); return 2; }
         MessageBoxW(g_hwnd, L"lily could not start the Windows speech recognizer.\n"
