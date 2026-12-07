@@ -13,7 +13,11 @@ you need windows 10 or 11, a microphone set as the default device, and a speech 
 3. hold `F9`, speak, and let go. the text is pasted at the cursor.
 4. press `Esc` while holding `F9` to throw it away.
 
-while you talk, a small capsule drops in at the top of the screen. it is a dot matrix wave that follows your voice, with the loudest part in the middle and older sound spreading outward. a sweep runs across it while the text is worked out. a green tick means the paste landed. a red cross, with a short shake, means lily heard nothing. clicks pass through the bar. meetings turn the dots red. the settings page can move the bar to the bottom. the preview button on the dictate page plays the whole sequence without a mic.
+while you talk, a small capsule drops in at the top of the screen. it is a dot matrix wave that follows your voice, rose when you speak softly and petal white when you are loud, with the loudest part in the middle and older sound spreading outward. a few tiny petals drift through the dots. a gold sweep runs across it while the text is worked out. when the paste lands, a blossom opens in the middle. a vermilion cross, with a short shake, means lily heard nothing. clicks pass through the bar. meetings turn the dots wisteria purple. the settings page can move the bar to the bottom. the preview button on the dictate page plays the whole sequence without a mic.
+
+## look
+
+the interface is a sakura theme with a night version and a day version. night is plum-black. day is blush cream. both carry the same pink. petals fall slowly behind the content, and a cherry branch grows out of the bottom corner of the sidebar, with a handful of open blossoms and a few buds that have not opened yet, so the first screen already says spring. surfaces are steps of one pink-leaning hue. the accent is blossom pink. its complement on the colour wheel is leaf green, which is why green means success and nothing else. gold means work in progress. vermilion means a problem. wisteria means a meeting. a screen has one pink button at most. hover is instant, and the sidebar and the buttons show a hand cursor. `theme` in `lily.ini` is `auto`, `dark`, or `light`, and the settings page has a picker. `auto` follows the windows app mode. petals are cheap. they cost a timer tick and a back buffer, and they stop painting when the window is minimized.
 
 `Ctrl+Alt+V` pastes the last dictation again. `Ctrl+Alt+M` starts or stops a meeting. `Ctrl+Alt+A` opens annotate. the tray menu has the same actions, plus a switch for tap to talk, where one press starts and the next press stops.
 
@@ -146,6 +150,7 @@ starts the mcp server described below.
 | `spoken_punctuation` | `1` | turn the words period, comma, question mark, and new line into the real things. |
 | `remove_fillers` | `1` | drop standalone um and uh. |
 | `smart_capitalize` | `1` | capitalize sentence starts and the word i. |
+| `theme` | `auto` | `auto`, `dark` (night sakura), or `light` (day sakura). |
 | `pill_position` | `top` | `top` or `bottom`. where the capsule appears. |
 | `start_with_windows` | `0` | add lily to the per user run key. the settings page writes it. |
 | `history_days` | `0` | drop history lines older than this many days on start. 0 keeps everything. |

@@ -48,7 +48,7 @@ enum : UINT_PTR {
     IDT_OVERLAY  = 1003, // recording-dot blink
     IDT_TEST_END = 1004,
     IDT_OVERLAY_HIDE = 1005,
-    IDT_PREVIEW1 = 1010, IDT_PREVIEW2 = 1011, IDT_PREVIEW3 = 1012,
+    IDT_UIHOVER = 1020, IDT_PREVIEW1 = 1010, IDT_PREVIEW2 = 1011, IDT_PREVIEW3 = 1012,
     IDT_DEMO1 = 1006, IDT_DEMO2 = 1007, IDT_DEMO3 = 1008, IDT_DEMO4 = 1009,
 };
 enum MenuId : UINT {
@@ -114,6 +114,7 @@ struct Config {
     std::string grammar = "basic"; // raw | basic | polished transcript cleanup
     std::string neuralModel = "sherpa-whisper-tiny.en"; // folder name inside the models folder
     std::string pillPosition = "top"; // top | bottom
+    std::string theme = "auto";       // auto | dark | light
     bool startWithWindows = false;
     int  historyDays = 0; // 0 keeps everything, otherwise prune older entries on start
     int  neuralThreads = 2;
@@ -127,6 +128,44 @@ static std::wstring g_savedClip;
 static bool         g_hasSavedClip = false;
 static DWORD        g_clipSeqAfterPaste = 0;
 static std::wstring g_lastDictation;
+
+// colour tokens, a sakura palette. surfaces are plum-black at night and blush-cream by day,
+// so every layer is a darker or lighter step of the same pink-leaning hue. the accent is
+// blossom pink. its complement on the wheel is leaf green, which is why green means success
+// and nothing else. gold marks work in progress, vermilion marks problems, and wisteria
+// purple marks a meeting. a colour never does two jobs.
+struct Pal {
+    COLORREF side, page, card, field, border, border2, btn, btnHover, btnPress, navActive, hover, trackOff;
+    COLORREF text, textHi, muted, faint, knob, accent, accentPress, accentHi, onAccent, okBg, okFg, warnBg, listenBg;
+    COLORREF petalA, petalB;
+    bool dark;
+};
+static Pal g_P;
+static void InitPalette(const std::string& theme) {
+    bool dark = true;
+    if (theme == "light") dark = false;
+    else if (theme != "dark") {
+        DWORD v = 0, sz = sizeof(v);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                         L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS)
+            dark = (v == 0);
+    }
+    if (dark) {
+        g_P = {RGB(21, 11, 24), RGB(29, 16, 33), RGB(42, 25, 46), RGB(33, 19, 37), RGB(72, 44, 76), RGB(96, 60, 102),
+               RGB(50, 30, 55), RGB(64, 39, 70), RGB(80, 48, 86), RGB(62, 34, 62), RGB(44, 26, 48), RGB(84, 56, 88),
+               RGB(250, 234, 241), RGB(255, 244, 248), RGB(198, 160, 180), RGB(146, 108, 130), RGB(255, 248, 251),
+               RGB(255, 143, 177), RGB(232, 106, 146), RGB(255, 190, 210), RGB(58, 16, 38),
+               RGB(34, 60, 42), RGB(164, 224, 160), RGB(66, 50, 22), RGB(84, 36, 66),
+               RGB(255, 168, 196), RGB(255, 214, 228), true};
+    } else {
+        g_P = {RGB(253, 235, 242), RGB(255, 247, 250), RGB(255, 255, 255), RGB(255, 255, 255), RGB(244, 212, 224), RGB(232, 188, 206),
+               RGB(253, 238, 244), RGB(250, 224, 234), RGB(246, 208, 222), RGB(251, 222, 234), RGB(252, 232, 240), RGB(236, 200, 214),
+               RGB(74, 36, 56), RGB(50, 20, 38), RGB(150, 98, 124), RGB(190, 146, 166), RGB(255, 255, 255),
+               RGB(225, 86, 134), RGB(196, 62, 110), RGB(225, 86, 134), RGB(255, 255, 255),
+               RGB(218, 242, 212), RGB(46, 120, 60), RGB(255, 238, 198), RGB(252, 214, 230),
+               RGB(244, 150, 184), RGB(252, 196, 216), false};
+    }
+}
 
 // ---------------------------------------------------------------- utilities
 static std::string Narrow(const std::wstring& w, UINT cp = CP_UTF8) {
@@ -505,6 +544,7 @@ static void LoadConfig() {
         else if (key == "engine")            g_cfg.neuralEngine = (val == "neural");
         else if (key == "neural_model_dir")  g_cfg.neuralModelDir = Wide(val);
         else if (key == "neural_model")      { g_cfg.neuralModel = val; g_cfg.neuralModelDir = g_cfg.exeDir + L"\\models\\" + Wide(val); }
+        else if (key == "theme")             g_cfg.theme = (val == "light" || val == "dark") ? val : "auto";
         else if (key == "pill_position")     g_cfg.pillPosition = (val == "bottom") ? "bottom" : "top";
         else if (key == "start_with_windows") g_cfg.startWithWindows = (val == "1");
         else if (key == "history_days")      g_cfg.historyDays = atoi(val.c_str());
@@ -648,16 +688,27 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
     const float startX = (kPillW - COLS * PITCH) / 2.0f, startY = (kPillH - ROWS * PITCH) / 2.0f;
     struct C3 { float r, g, b; };
     C3 dots[ROWS][COLS];
-    const C3 unlit{24, 26, 29};
-    C3 lit = meeting ? C3{255, 128, 128} : C3{238, 240, 242};
-    if (state == 2) lit = C3{74, 222, 128};
-    if (state == 3) lit = C3{248, 113, 113};
+    const C3 unlit{40, 23, 44};
+    // quiet sound is deep rose and loud sound turns petal white. each state keeps its own hue.
+    C3 litLo{236, 88, 140}, litHi{255, 214, 232};
+    if (meeting) { litLo = C3{160, 130, 255}; litHi = C3{236, 222, 255}; }
+    if (state == 2) { litLo = C3{255, 150, 186}; litHi = C3{255, 232, 242}; }
+    if (state == 3) { litLo = litHi = C3{255, 104, 84}; }
+    if (state == 4) { litLo = C3{255, 190, 90}; litHi = C3{255, 228, 150}; }
     double elapsed = (double)(now - g_stateStart);
+    // four tiny petals drift diagonally through the grid while listening or working
+    bool drift[ROWS][COLS] = {};
+    for (int k = 0; k < 4; k++) {
+        int dc = (int)fmod(now * 0.011 * (0.7 + 0.25 * k) + k * 9.0, COLS);
+        int dr = (int)fmod(now * 0.0042 * (0.8 + 0.2 * k) + k * 2.0, ROWS + 2) - 1;
+        if (dr >= 0 && dr < ROWS) drift[dr][dc] = true;
+    }
     for (int r = 0; r < ROWS; r++)
         for (int c = 0; c < COLS; c++) {
             float dist = fabsf(c - (COLS - 1) / 2.0f), half = COLS / 2.0f;
             float taper = 1.0f - (dist / half) * (dist / half) * 0.7f;
             float b = 0;
+            bool stamen = false;
             if (state == 1) {
                 int hi = std::min(23, (int)(dist * 24.0f / half));
                 float shimmer = 0.5f + 0.5f * (float)sin(now * 0.012 + c * 1.9);
@@ -674,9 +725,19 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
                 float dr = fabsf((float)r - 3.0f);
                 b = sweep * std::max(0.0f, 1.0f - dr * 0.45f);
                 if (r == 3) b = std::max(b, 0.22f);
-            } else if (state == 2 || state == 3) {
-                const char* const* glyph = state == 2 ? kCheckGlyph : kCrossGlyph;
-                int gw = state == 2 ? 9 : 7;
+            } else if (state == 2) {
+                // a five petal blossom that opens from the middle, with a gold heart
+                float dx = c - (COLS - 1) / 2.0f, dy = (float)r - 3.0f;
+                float Rg = (float)std::min(3.9, elapsed / 300.0 * 3.9);
+                float dist = sqrtf(dx * dx + dy * dy);
+                float ang = atan2f(dy, dx);
+                float rho = Rg * (0.52f + 0.48f * fabsf(cosf(2.5f * (ang + 1.5708f))));
+                b = std::max(0.0f, std::min(1.0f, rho - dist + 0.55f));
+                if (dist < 0.9f) { b = 0; stamen = Rg > 1.2f; }
+                else if (r == 3 && b < 0.1f) b = 0.1f * taper;
+            } else if (state == 3) {
+                const char* const* glyph = kCrossGlyph;
+                int gw = 7;
                 int gx = c - (COLS - gw) / 2;
                 if (gx >= 0 && gx < gw && glyph[r][gx] == '#') {
                     // reveal left to right over about 220 ms
@@ -684,10 +745,15 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
                     b = gx <= reveal ? 1.0f : 0.0f;
                 } else if (r == 3) b = 0.12f * taper;
             }
+            if ((state == 1 || state == 4) && drift[r][c]) b = std::max(b, 0.62f);
+            float gb = b * b;
+            C3 lit{litLo.r + (litHi.r - litLo.r) * gb, litLo.g + (litHi.g - litLo.g) * gb, litLo.b + (litHi.b - litLo.b) * gb};
+            float mix = std::min(1.0f, b * 1.1f);
             C3 col;
-            col.r = unlit.r + (lit.r - unlit.r) * b;
-            col.g = unlit.g + (lit.g - unlit.g) * b;
-            col.b = unlit.b + (lit.b - unlit.b) * b;
+            col.r = unlit.r + (lit.r - unlit.r) * mix;
+            col.g = unlit.g + (lit.g - unlit.g) * mix;
+            col.b = unlit.b + (lit.b - unlit.b) * mix;
+            if (stamen) col = C3{255, 206, 110};
             dots[r][c] = col;
         }
     const float R = kPillH / 2.0f;
@@ -698,10 +764,10 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
             float qx = std::min(std::max(px, R), kPillW - R);
             float sd = sqrtf((px - qx) * (px - qx) + (py - R) * (py - R)) - R;
             float cov = std::max(0.0f, std::min(1.0f, 0.5f - sd));
-            C3 base{15, 16, 18};
+            C3 base{20, 10, 24};
             // thin lighter ring on the edge, fading inward
             float ring = std::max(0.0f, std::min(1.0f, (sd + 1.6f) / 1.6f));
-            base.r += 34 * ring; base.g += 36 * ring; base.b += 40 * ring;
+            base.r += 62 * ring; base.g += 30 * ring; base.b += 54 * ring;
             // soft top highlight
             float hl = std::max(0.0f, 1.0f - py / 14.0f) * 5.0f;
             base.r += hl; base.g += hl; base.b += hl;
@@ -2726,7 +2792,7 @@ static std::vector<HWND> g_pgCtrl[6];
 static std::vector<std::wstring> g_meetingListIds;
 enum UiId : UINT {
     IDC_TAP = 4101, IDC_RESTORE, IDC_APPEND, IDC_TESTMIC, IDC_OPENCONFIG,
-    IDC_HISTSEARCH, IDC_HISTLIST, IDC_REFRESH, IDC_OPENHISTORY, IDC_HISTCOPY, IDC_HISTDEL, IDC_PREVIEW, IDC_PILLBOT,
+    IDC_HISTSEARCH, IDC_HISTLIST, IDC_REFRESH, IDC_OPENHISTORY, IDC_HISTCOPY, IDC_HISTDEL, IDC_PREVIEW, IDC_PILLBOT, IDC_THEME,
     IDC_SPOKEN, IDC_FILLERS, IDC_CAPS, IDC_OPENREPL, IDC_OPENVOCAB, IDC_SCRIPTEDIT,
     IDC_ENGSAPI, IDC_ENGNEURAL, IDC_FETCHNEURAL, IDC_OPENMODELS,
     IDC_MEETINGBTN, IDC_OPENMEET, IDC_MEETLIST,
@@ -2809,6 +2875,7 @@ static void SaveConfigToFile() {
     fprintf(f, "neural_language=%s\n", g_cfg.neuralLanguage.c_str());
     fprintf(f, "neural_model=%s\n", g_cfg.neuralModel.c_str());
     fprintf(f, "pill_position=%s\n", g_cfg.pillPosition.c_str());
+    fprintf(f, "theme=%s\n", g_cfg.theme.c_str());
     fprintf(f, "start_with_windows=%d\n", (int)g_cfg.startWithWindows);
     fprintf(f, "history_days=%d\n", g_cfg.historyDays);
     if (!g_cfg.ffmpegPath.empty())
@@ -2817,6 +2884,8 @@ static void SaveConfigToFile() {
         fprintf(f, "script=%s\n", Narrow(g_cfg.scriptCmd).c_str());
     fclose(f);
 }
+static UINT g_hoverCtl = 0;   // control under the pointer, for the hover fill
+static int g_hoverNav = -1;    // sidebar item under the pointer
 static bool IsToggleId(UINT id) {
     return id == IDC_TAP || id == IDC_RESTORE || id == IDC_APPEND || id == IDC_SPOKEN ||
            id == IDC_FILLERS || id == IDC_CAPS || id == IDC_API || id == IDC_STARTUP || id == IDC_PILLBOT;
@@ -2838,7 +2907,7 @@ static void DarkTheme(HWND c) {
     static HMODULE ux = LoadLibraryW(L"uxtheme.dll");
     typedef HRESULT (WINAPI *SetThemeFn)(HWND, LPCWSTR, LPCWSTR);
     static SetThemeFn fn = ux ? (SetThemeFn)GetProcAddress(ux, "SetWindowTheme") : nullptr;
-    if (fn && c) fn(c, L"DarkMode_Explorer", nullptr);
+    if (fn && c) fn(c, g_P.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
 }
 static HWND MakeUiCtrl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style,
                        int x, int y, int w, int h, UINT id, int page) {
@@ -2878,6 +2947,8 @@ static void SyncControlsFromCfg() {
     if (meet) SetWindowTextW(meet, g_meetingRec ? L"Stop meeting" : L"Start meeting");
     chk(IDC_STARTUP, g_cfg.startWithWindows);
     chk(IDC_PILLBOT, g_cfg.pillPosition == "bottom");
+    if (HWND th = GetDlgItem(g_mainWnd, IDC_THEME))
+        SendMessageW(th, CB_SETCURSEL, g_cfg.theme == "dark" ? 1 : g_cfg.theme == "light" ? 2 : 0, 0);
     if (HWND mdl = GetDlgItem(g_mainWnd, IDC_MODEL)) {
         ScanModels();
         SendMessageW(mdl, CB_RESETCONTENT, 0, 0);
@@ -2917,6 +2988,10 @@ static void GatherControlsToCfg() {
     g_cfg.removeFillers = get(IDC_FILLERS);
     g_cfg.smartCaps = get(IDC_CAPS);
     g_cfg.apiEnabled = get(IDC_API);
+    if (HWND th = GetDlgItem(g_mainWnd, IDC_THEME)) {
+        LRESULT s = SendMessageW(th, CB_GETCURSEL, 0, 0);
+        g_cfg.theme = s == 1 ? "dark" : s == 2 ? "light" : "auto";
+    }
     if (GetDlgItem(g_mainWnd, IDC_PILLBOT)) g_cfg.pillPosition = get(IDC_PILLBOT) ? "bottom" : "top";
     if (GetDlgItem(g_mainWnd, IDC_STARTUP)) {
         bool want = get(IDC_STARTUP);
@@ -3007,10 +3082,10 @@ static void UiDrawText(HDC hdc, const std::wstring& text, int x, int y, int w, i
 }
 static void UiCard(HDC hdc, int x, int y, int w, int h) {
     HRGN rgn = CreateRoundRectRgn(x, y, x + w, y + h, 18, 18);
-    HBRUSH fill = CreateSolidBrush(RGB(34, 34, 42));
+    HBRUSH fill = CreateSolidBrush(g_P.card);
     FillRgn(hdc, rgn, fill);
     DeleteObject(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, RGB(52, 52, 62));
+    HPEN pen = CreatePen(PS_SOLID, 1, g_P.border);
     HGDIOBJ oldPen = SelectObject(hdc, pen);
     HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
     RoundRect(hdc, x, y, x + w, y + h, 18, 18);
@@ -3018,6 +3093,106 @@ static void UiCard(HDC hdc, int x, int y, int w, int h) {
     SelectObject(hdc, oldBrush);
     DeleteObject(pen);
     DeleteObject(rgn);
+}
+// one cherry petal: a teardrop with the little notch at the tip
+static void DrawPetalShape(HDC hdc, float cx, float cy, float len, float wid, float ang, COLORREF col) {
+    static const float shape[][2] = {{0, 0}, {0.25f, -0.55f}, {0.7f, -0.62f}, {0.95f, -0.32f}, {1.0f, -0.1f},
+                                     {0.88f, 0}, {1.0f, 0.1f}, {0.95f, 0.32f}, {0.7f, 0.62f}, {0.25f, 0.55f}};
+    POINT pts[10];
+    float ca = cosf(ang), sa = sinf(ang);
+    for (int i = 0; i < 10; i++) {
+        float u = shape[i][0] * len, v = shape[i][1] * wid;
+        pts[i].x = (LONG)(cx + u * ca - v * sa + 0.5f);
+        pts[i].y = (LONG)(cy + u * sa + v * ca + 0.5f);
+    }
+    HBRUSH br = CreateSolidBrush(col);
+    HGDIOBJ ob = SelectObject(hdc, br);
+    HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
+    Polygon(hdc, pts, 10);
+    SelectObject(hdc, ob); SelectObject(hdc, op);
+    DeleteObject(br);
+}
+static void DrawBlossom(HDC hdc, float cx, float cy, float r, COLORREF petal, COLORREF heart) {
+    for (int k = 0; k < 5; k++)
+        DrawPetalShape(hdc, cx, cy, r, r * 0.9f, -1.5708f + k * 1.25664f, petal);
+    HBRUSH br = CreateSolidBrush(heart);
+    HGDIOBJ ob = SelectObject(hdc, br);
+    HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
+    int hr = std::max(2, (int)(r * 0.22f));
+    Ellipse(hdc, (int)cx - hr, (int)cy - hr, (int)cx + hr + 1, (int)cy + hr + 1);
+    SelectObject(hdc, ob); SelectObject(hdc, op);
+    DeleteObject(br);
+}
+struct Petal { float x, y, vx, vy, rot, vr, size, phase; int tone; };
+static std::vector<Petal> g_petals;
+static uint32_t g_petalSeed = 12345;
+static float PetalRand() { g_petalSeed = g_petalSeed * 1664525u + 1013904223u; return (g_petalSeed >> 8) / 16777216.0f; }
+static void SpawnPetal(Petal& p, int w, int h, bool anywhere) {
+    p.x = PetalRand() * w;
+    p.y = anywhere ? PetalRand() * h : -20.0f - PetalRand() * 80.0f;
+    p.vy = 0.7f + PetalRand() * 0.9f;
+    p.vx = -0.2f + PetalRand() * 0.5f;
+    p.rot = PetalRand() * 6.28f;
+    p.vr = (PetalRand() - 0.5f) * 0.08f;
+    p.size = 15.0f + PetalRand() * 15.0f;
+    p.phase = PetalRand() * 6.28f;
+    p.tone = PetalRand() > 0.5f ? 1 : 0;
+}
+static void InitPetals(int w, int h) {
+    g_petals.assign(22, Petal{});
+    for (auto& p : g_petals) SpawnPetal(p, w, h, true);
+}
+static void StepPetals(int w, int h) {
+    for (auto& p : g_petals) {
+        p.phase += 0.05f;
+        p.x += p.vx + sinf(p.phase) * 0.7f;
+        p.y += p.vy;
+        p.rot += p.vr;
+        if (p.y > h + 24 || p.x > w + 30 || p.x < -30) SpawnPetal(p, w, h, false);
+    }
+}
+static COLORREF MixColor(COLORREF a, COLORREF b, float t) {
+    return RGB((int)(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t), (int)(GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t),
+               (int)(GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t));
+}
+// petals drift behind the content. over the sidebar they blend into its colour a bit more
+static void DrawPetals(HDC hdc) {
+    for (auto& p : g_petals) {
+        COLORREF under = p.x < 222 ? g_P.side : g_P.page;
+        COLORREF col = MixColor(under, p.tone ? g_P.petalB : g_P.petalA, g_P.dark ? 0.9f : 0.95f);
+        DrawPetalShape(hdc, p.x, p.y, p.size, p.size * 0.7f, p.rot + 1.2f, col);
+    }
+}
+// a cherry branch climbing out of the bottom left corner of the sidebar
+static void DrawBranch(HDC hdc, int h) {
+    COLORREF wood = g_P.dark ? RGB(96, 58, 64) : RGB(150, 104, 100);
+    HPEN pen = CreatePen(PS_SOLID, 4, wood);
+    HGDIOBJ old = SelectObject(hdc, pen);
+    POINT trunk[] = {{-6, h + 4}, {30, h - 40}, {70, h - 74}, {118, h - 92}, {170, h - 140}};
+    Polyline(hdc, trunk, 5);
+    SelectObject(hdc, old);
+    DeleteObject(pen);
+    HPEN thin = CreatePen(PS_SOLID, 2, wood);
+    old = SelectObject(hdc, thin);
+    POINT twigA[] = {{70, h - 74}, {96, h - 66}, {132, h - 50}};
+    POINT twigB[] = {{118, h - 92}, {128, h - 120}, {122, h - 152}};
+    POINT twigC[] = {{30, h - 40}, {44, h - 78}, {40, h - 112}};
+    Polyline(hdc, twigA, 3); Polyline(hdc, twigB, 3); Polyline(hdc, twigC, 3);
+    SelectObject(hdc, old);
+    DeleteObject(thin);
+    COLORREF petal = g_P.dark ? RGB(255, 190, 212) : RGB(246, 156, 190);
+    COLORREF heart = g_P.dark ? RGB(232, 106, 146) : RGB(204, 70, 118);
+    struct B { float x, y, r; };
+    const B blossoms[] = {{132, (float)h - 50, 11}, {122, (float)h - 152, 12}, {40, (float)h - 112, 10}, {96, (float)h - 66, 8},
+                          {170, (float)h - 140, 13}, {150, (float)h - 108, 9}, {60, (float)h - 60, 9}};
+    for (auto& b : blossoms) DrawBlossom(hdc, b.x, b.y, b.r, petal, heart);
+    HBRUSH bud = CreateSolidBrush(g_P.accent);
+    HGDIOBJ ob = SelectObject(hdc, bud);
+    HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
+    const POINT buds[] = {{20, h - 22}, {80, h - 96}, {104, h - 100}, {112, h - 124}};
+    for (auto& b : buds) Ellipse(hdc, b.x - 3, b.y - 3, b.x + 4, b.y + 4);
+    SelectObject(hdc, ob); SelectObject(hdc, op);
+    DeleteObject(bud);
 }
 static void DrawNavIcon(HDC hdc, int index, int x, int y, COLORREF color) {
     HPEN pen = CreatePen(PS_SOLID, 2, color);
@@ -3084,15 +3259,16 @@ static void DrawNavIcon(HDC hdc, int index, int x, int y, COLORREF color) {
 static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CTLCOLORBTN || msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT ||
         msg == WM_CTLCOLORLISTBOX) {
-        static HBRUSH darkBrush = CreateSolidBrush(RGB(32, 32, 40));
+        static HBRUSH darkBrush = CreateSolidBrush(g_P.field);
         HDC hdc = (HDC)wp;
-        SetTextColor(hdc, RGB(235, 235, 242));
-        SetBkColor(hdc, RGB(32, 32, 40));
+        SetTextColor(hdc, g_P.text);
+        SetBkColor(hdc, g_P.field);
         SetBkMode(hdc, OPAQUE);
         return (LRESULT)darkBrush;
     }
     switch (msg) {
     case WM_CREATE: {
+        SetTimer(hwnd, IDT_UIHOVER, 40, nullptr);
         g_uiFont = CreateFontW(-19, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                DEFAULT_PITCH, L"Segoe UI");
@@ -3144,6 +3320,10 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MakeUiCtrl(hwnd, L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 262, 214, 688, 340, IDC_MEETLIST, 4);
         // page 5: settings
         MakeUiCtrl(hwnd, L"BUTTON", L"Hotkey: F9", BS_OWNERDRAW, 262, 150, 320, 46, IDC_CAPTURE, 5);
+        if (HWND th = MakeUiCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 610, 158, 240, 200, IDC_THEME, 5)) {
+            for (auto* label : {L"Match Windows", L"Night sakura", L"Day sakura"}) SendMessageW(th, CB_ADDSTRING, 0, (LPARAM)label);
+            SendMessageW(th, CB_SETCURSEL, 0, 0);
+        }
         MakeUiCtrl(hwnd, L"BUTTON", L"Run the local HTTP API (127.0.0.1)", chk, 262, 232, 560, 28, IDC_API, 5);
         MakeUiCtrl(hwnd, L"EDIT", L"17890", WS_BORDER | ES_AUTOHSCROLL, 262, 278, 140, 32, IDC_APIPORT, 5);
         MakeUiCtrl(hwnd, L"BUTTON", L"Start lily when I sign in to Windows", chk, 262, 328, 560, 28, IDC_STARTUP, 5);
@@ -3153,46 +3333,65 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hwnd, &ps);
+        HDC realDc = BeginPaint(hwnd, &ps);
         RECT rc{};
         GetClientRect(hwnd, &rc);
-        HBRUSH bg = CreateSolidBrush(RGB(27, 27, 33));
+        // everything is drawn off screen and copied once, so falling petals do not flicker
+        HDC hdc = CreateCompatibleDC(realDc);
+        HBITMAP backBmp = CreateCompatibleBitmap(realDc, rc.right, rc.bottom);
+        HGDIOBJ oldBack = SelectObject(hdc, backBmp);
+        HBRUSH bg = CreateSolidBrush(g_P.page);
         FillRect(hdc, &rc, bg);
         DeleteObject(bg);
-        for (int sx = 0; sx < 222; sx += 4) {
-            int shade = 18 + (sx * 10) / 222;
-            HBRUSH strip = CreateSolidBrush(RGB(shade, shade, shade + 6));
-            RECT one{sx, 0, std::min(sx + 4, 222), rc.bottom};
-            FillRect(hdc, &one, strip);
-            DeleteObject(strip);
+        {
+            HBRUSH sideFill = CreateSolidBrush(g_P.side);
+            RECT sideRc{0, 0, 222, rc.bottom};
+            FillRect(hdc, &sideRc, sideFill);
+            DeleteObject(sideFill);
+            HBRUSH edge = CreateSolidBrush(g_P.border);
+            RECT edgeRc{221, 0, 222, rc.bottom};
+            FillRect(hdc, &edgeRc, edge);
+            DeleteObject(edge);
         }
         {
+            // keep the branch inside the sidebar
+            HRGN clip = CreateRectRgn(0, 0, 221, rc.bottom);
+            SelectClipRgn(hdc, clip);
+            DrawBranch(hdc, rc.bottom - 8);
+            SelectClipRgn(hdc, nullptr);
+            DeleteObject(clip);
+        }
+        DrawPetals(hdc);
+        {
             HRGN tile = CreateRoundRectRgn(28, 30, 60, 62, 10, 10);
-            HBRUSH tileFill = CreateSolidBrush(RGB(230, 48, 64));
+            HBRUSH tileFill = CreateSolidBrush(g_P.accent);
             FillRgn(hdc, tile, tileFill);
             DeleteObject(tileFill);
             DeleteObject(tile);
-            HBRUSH dotFill = CreateSolidBrush(RGB(255, 255, 255));
-            HGDIOBJ oldDot = SelectObject(hdc, dotFill);
-            Ellipse(hdc, 37, 40, 49, 52);
-            SelectObject(hdc, oldDot);
-            DeleteObject(dotFill);
+            DrawBlossom(hdc, 44.0f, 46.5f, 12.0f, g_P.dark ? RGB(255, 246, 249) : RGB(255, 255, 255), g_P.accentPress);
         }
-        UiDrawText(hdc, L"lily", 68, 28, 150, 40, g_uiFontTitle, RGB(240, 240, 245), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        UiDrawText(hdc, Narrow(kVersion).empty() ? L"" : (std::wstring(L"v") + kVersion + L" - local dictation"),
-                   68, 68, 160, 22, g_uiFontSmall, RGB(140, 140, 152), DT_LEFT | DT_SINGLELINE);
+        UiDrawText(hdc, L"lily", 68, 28, 150, 40, g_uiFontTitle, g_P.textHi, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        UiDrawText(hdc, Narrow(kVersion).empty() ? L"" : (std::wstring(L"v") + kVersion + L"  local"),
+                   68, 68, 160, 22, g_uiFontSmall, g_P.faint, DT_LEFT | DT_SINGLELINE);
         const wchar_t* nav[] = {L"Dictate", L"History", L"Output", L"Engines", L"Meetings", L"Settings"};
         for (int i = 0; i < 6; i++) {
             int y = 132 + i * 48;
-            if (i == g_uiPage) {
+            if (i == g_uiPage || i == g_hoverNav) {
                 HRGN rgn = CreateRoundRectRgn(16, y - 6, 206, y + 34, 12, 12);
-                HBRUSH fill = CreateSolidBrush(RGB(44, 44, 54));
+                HBRUSH fill = CreateSolidBrush(i == g_uiPage ? g_P.navActive : g_P.hover);
                 FillRgn(hdc, rgn, fill);
                 DeleteObject(fill);
                 DeleteObject(rgn);
             }
-            DrawNavIcon(hdc, i, 30, y + 2, i == g_uiPage ? RGB(255, 120, 130) : RGB(170, 170, 182));
-            UiDrawText(hdc, nav[i], 66, y, 130, 28, g_uiFont, i == g_uiPage ? RGB(240, 240, 245) : RGB(170, 170, 182),
+            if (i == g_uiPage) {
+                HRGN bar = CreateRoundRectRgn(8, y, 12, y + 28, 4, 4);
+                HBRUSH ab = CreateSolidBrush(g_P.accent);
+                FillRgn(hdc, bar, ab);
+                DeleteObject(ab);
+                DeleteObject(bar);
+            }
+            DrawNavIcon(hdc, i, 30, y + 2, i == g_uiPage ? g_P.accentHi : g_P.muted);
+            UiDrawText(hdc, nav[i], 66, y, 130, 28, g_uiFont, i == g_uiPage ? g_P.textHi : g_P.muted,
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
         const wchar_t* titles[] = {L"Dictate", L"History", L"Output steps", L"Engines", L"Meetings", L"Settings"};
@@ -3203,54 +3402,59 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             L"Pick the recognizer. Neural loads on first use only.",
             L"Mic and system audio, transcribed when you stop.",
             L"Hotkey, API, and the things saved in lily.ini."};
-        UiDrawText(hdc, titles[g_uiPage], 250, 34, 700, 42, g_uiFontTitle, RGB(240, 240, 245), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        UiDrawText(hdc, subs[g_uiPage], 250, 78, 700, 24, g_uiFontSmall, RGB(150, 150, 162), DT_LEFT | DT_SINGLELINE);
+        UiDrawText(hdc, titles[g_uiPage], 250, 34, 700, 42, g_uiFontTitle, g_P.textHi, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        UiDrawText(hdc, subs[g_uiPage], 250, 78, 700, 24, g_uiFontSmall, g_P.muted, DT_LEFT | DT_SINGLELINE);
         if (g_uiPage == 0) {
             UiCard(hdc, 250, 118, 700, 62);
             std::wstring line1 = std::wstring(L"Engine: ") +
                 (g_cfg.neuralEngine ? L"Neural Whisper (sherpa-onnx)" : L"SAPI (Windows built in)");
             std::wstring line2 = L"Hotkey: " + HotkeyName(g_cfg.hotkeyVk) +
                 (g_cfg.tapMode ? L" (tap to start and stop)" : L" (hold to talk)");
-            UiDrawText(hdc, line1, 274, 130, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            UiDrawText(hdc, line2, 274, 156, 650, 26, g_uiFontSmall, RGB(160, 160, 174), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, line1, 274, 130, 650, 26, g_uiFont, g_P.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, line2, 274, 156, 650, 26, g_uiFontSmall, g_P.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             {
                 HRGN pill = CreateRoundRectRgn(762, 132, 932, 162, 14, 14);
-                HBRUSH pillFill = CreateSolidBrush(g_listening ? RGB(122, 32, 40) : (g_enabled ? RGB(23, 58, 40) : RGB(58, 50, 30)));
+                HBRUSH pillFill = CreateSolidBrush(g_listening ? g_P.listenBg : (g_enabled ? g_P.okBg : g_P.warnBg));
                 FillRgn(hdc, pill, pillFill);
                 DeleteObject(pillFill);
                 DeleteObject(pill);
                 UiDrawText(hdc, g_listening ? L"listening" : (g_enabled ? L"ready" : L"paused"),
-                           762, 134, 170, 26, g_uiFontSmall, RGB(245, 245, 248),
+                           762, 134, 170, 26, g_uiFontSmall, g_listening ? g_P.text : (g_enabled ? g_P.okFg : g_P.text),
                            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             UiDrawText(hdc, L"Idle footprint stays small. The neural engine loads on first use and is freed back to the OS only when lily exits.",
-                       262, 400, 688, 52, g_uiFontSmall, RGB(150, 150, 162));
+                       262, 400, 688, 52, g_uiFontSmall, g_P.muted);
             UiDrawText(hdc, L"Esc while the hotkey is held throws the current dictation away. Ctrl+Alt+V pastes the last one again. Ctrl+Alt+M toggles a meeting. Ctrl+Alt+A opens annotate.",
-                       262, 458, 688, 52, g_uiFontSmall, RGB(150, 150, 162));
+                       262, 458, 688, 52, g_uiFontSmall, g_P.muted);
         } else if (g_uiPage == 2) {
             UiCard(hdc, 250, 252, 700, 92);
             UiDrawText(hdc, L"replacements.txt holds one rule per line: from => to. vocabulary.txt is the same format, for names the recognizer keeps misspelling. A file called replacements-chrome.exe.txt only applies while Chrome has focus.",
-                       274, 264, 652, 72, g_uiFontSmall, RGB(180, 180, 192));
-            UiDrawText(hdc, L"Script step (runs last, stdin in, stdout out):", 262, 432, 688, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_SINGLELINE);
-            UiDrawText(hdc, L"Transcript grammar:", 262, 514, 300, 24, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                       274, 264, 652, 72, g_uiFontSmall, g_P.muted);
+            UiDrawText(hdc, L"Script step (runs last, stdin in, stdout out):", 262, 432, 688, 26, g_uiFont, g_P.text, DT_LEFT | DT_SINGLELINE);
+            UiDrawText(hdc, L"Transcript grammar:", 262, 514, 300, 24, g_uiFont, g_P.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         } else if (g_uiPage == 3) {
-            UiDrawText(hdc, L"Recognition language:", 262, 236, 500, 24, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            UiDrawText(hdc, L"Neural model:", 262, 308, 500, 24, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, L"Recognition language:", 262, 236, 500, 24, g_uiFont, g_P.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, L"Neural model:", 262, 308, 500, 24, g_uiFont, g_P.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             UiCard(hdc, 250, 392, 700, 100);
             std::wstring dll = g_cfg.exeDir + L"\\sherpa\\sherpa-onnx-c-api.dll";
             ModelFiles mf = FindModelFiles(g_cfg.neuralModelDir);
             std::wstring s1 = FileExistsW(dll) ? L"Runtime: sherpa-onnx DLL found." : L"Runtime: missing. Use Download neural files below.";
             std::wstring s2 = mf.ok ? (mf.transducer ? L"Model: transducer (parakeet style) found." : L"Model: whisper found.")
                                     : L"Model: missing. Use Download neural files below.";
-            UiDrawText(hdc, s1, 274, 402, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            UiDrawText(hdc, s2, 274, 432, 650, 26, g_uiFont, RGB(225, 225, 232), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            UiDrawText(hdc, L"Folder: " + g_cfg.neuralModelDir, 274, 462, 650, 22, g_uiFontSmall, RGB(150, 150, 162), DT_LEFT | DT_SINGLELINE);
+            UiDrawText(hdc, s1, 274, 402, 650, 26, g_uiFont, g_P.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, s2, 274, 432, 650, 26, g_uiFont, g_P.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, L"Folder: " + g_cfg.neuralModelDir, 274, 462, 650, 22, g_uiFontSmall, g_P.muted, DT_LEFT | DT_SINGLELINE);
         } else if (g_uiPage == 5) {
             UiCard(hdc, 250, 488, 700, 64);
             UiDrawText(hdc, L"API port changes need a restart. Engine, hotkey, and output settings apply right away. Save writes everything to lily.ini.",
-                       274, 500, 652, 44, g_uiFontSmall, RGB(180, 180, 192));
-            UiDrawText(hdc, L"API port", 420, 280, 200, 26, g_uiFontSmall, RGB(160, 160, 174), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                       274, 500, 652, 44, g_uiFontSmall, g_P.muted);
+            UiDrawText(hdc, L"Theme (applies on next start)", 610, 128, 330, 26, g_uiFontSmall, g_P.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            UiDrawText(hdc, L"API port", 420, 280, 200, 26, g_uiFontSmall, g_P.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
+        BitBlt(realDc, 0, 0, rc.right, rc.bottom, hdc, 0, 0, SRCCOPY);
+        SelectObject(hdc, oldBack);
+        DeleteObject(backBmp);
+        DeleteDC(hdc);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -3261,18 +3465,18 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT rc = dis->rcItem;
         if (IsRadioId(dis->CtlID)) {
             bool on = ChkOf(dis->hwndItem);
-            HBRUSH page = CreateSolidBrush(RGB(27, 27, 33));
+            HBRUSH page = CreateSolidBrush(g_P.page);
             FillRect(hdc, &rc, page);
             DeleteObject(page);
             int cy = (rc.top + rc.bottom) / 2;
-            HPEN rp = CreatePen(PS_SOLID, 2, on ? RGB(206, 44, 58) : RGB(110, 112, 124));
+            HPEN rp = CreatePen(PS_SOLID, 2, on ? g_P.accent : g_P.faint);
             HGDIOBJ op = SelectObject(hdc, rp);
             HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
             Ellipse(hdc, rc.left + 3, cy - 9, rc.left + 21, cy + 9);
             SelectObject(hdc, op); SelectObject(hdc, ob);
             DeleteObject(rp);
             if (on) {
-                HBRUSH dot = CreateSolidBrush(RGB(206, 44, 58));
+                HBRUSH dot = CreateSolidBrush(g_P.accent);
                 HGDIOBJ ob2 = SelectObject(hdc, dot);
                 HGDIOBJ op2 = SelectObject(hdc, GetStockObject(NULL_PEN));
                 Ellipse(hdc, rc.left + 8, cy - 4, rc.left + 17, cy + 5);
@@ -3284,23 +3488,23 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RECT tr{rc.left + 32, rc.top, rc.right, rc.bottom};
             HFONT of = (HFONT)SelectObject(hdc, g_uiFont);
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, RGB(230, 230, 238));
+            SetTextColor(hdc, g_P.text);
             DrawTextW(hdc, lb, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             SelectObject(hdc, of);
             return TRUE;
         }
         if (IsToggleId(dis->CtlID)) {
             bool on = ChkOf(dis->hwndItem);
-            HBRUSH page = CreateSolidBrush(RGB(27, 27, 33));
+            HBRUSH page = CreateSolidBrush(g_P.page);
             FillRect(hdc, &rc, page);
             DeleteObject(page);
             int cy = (rc.top + rc.bottom) / 2;
             HRGN track = CreateRoundRectRgn(rc.left + 2, cy - 11, rc.left + 44, cy + 11, 22, 22);
-            HBRUSH tf = CreateSolidBrush(on ? RGB(206, 44, 58) : RGB(58, 60, 70));
+            HBRUSH tf = CreateSolidBrush(on ? g_P.accent : g_P.trackOff);
             FillRgn(hdc, track, tf);
             DeleteObject(tf); DeleteObject(track);
             int kx = on ? rc.left + 25 : rc.left + 6;
-            HBRUSH kb = CreateSolidBrush(RGB(250, 250, 252));
+            HBRUSH kb = CreateSolidBrush(g_P.knob);
             HGDIOBJ ob = SelectObject(hdc, kb);
             HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
             Ellipse(hdc, kx, cy - 8, kx + 17, cy + 9);
@@ -3311,19 +3515,20 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RECT tr{rc.left + 56, rc.top, rc.right, rc.bottom};
             HFONT of = (HFONT)SelectObject(hdc, g_uiFontSmall);
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, RGB(225, 225, 232));
+            SetTextColor(hdc, g_P.text);
             DrawTextW(hdc, lb, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(hdc, of);
             return TRUE;
         }
         HRGN rgn = CreateRoundRectRgn(rc.left, rc.top, rc.right, rc.bottom, 12, 12);
         bool accent = (dis->CtlID == IDC_TESTMIC || dis->CtlID == IDC_SAVE);
+        bool hot = dis->CtlID == g_hoverCtl;
         HBRUSH fill = CreateSolidBrush((dis->itemState & ODS_SELECTED)
-                                           ? (accent ? RGB(178, 36, 50) : RGB(58, 58, 72))
-                                           : (accent ? RGB(206, 44, 58) : RGB(42, 42, 52)));
+                                           ? (accent ? g_P.accentPress : g_P.btnPress)
+                                           : (accent ? (hot ? g_P.accentHi : g_P.accent) : (hot ? g_P.btnHover : g_P.btn)));
         FillRgn(hdc, rgn, fill);
         DeleteObject(fill);
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(66, 66, 78));
+        HPEN pen = CreatePen(PS_SOLID, 1, accent ? g_P.accent : g_P.border2);
         HGDIOBJ oldPen = SelectObject(hdc, pen);
         HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 12, 12);
@@ -3335,7 +3540,7 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         GetWindowTextW(dis->hwndItem, buf, 256);
         HFONT oldFont = (HFONT)SelectObject(hdc, g_uiFont);
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, RGB(240, 240, 245));
+        SetTextColor(hdc, accent ? g_P.onAccent : g_P.textHi);
         DrawTextW(hdc, buf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(hdc, oldFont);
         return TRUE;
@@ -3352,7 +3557,7 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        if ((id == IDC_LANG || id == IDC_GRAMMAR || id == IDC_MODEL) && code == CBN_SELCHANGE) {
+        if ((id == IDC_LANG || id == IDC_GRAMMAR || id == IDC_MODEL || id == IDC_THEME) && code == CBN_SELCHANGE) {
             GatherControlsToCfg();
             Log("language or grammar changed in settings");
             return 0;
@@ -3488,6 +3693,48 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
+    case WM_TIMER:
+        if (wp == IDT_UIHOVER) {
+            if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+                RECT cr{};
+                GetClientRect(hwnd, &cr);
+                if (g_petals.empty()) InitPetals(cr.right, cr.bottom);
+                StepPetals(cr.right, cr.bottom);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            // hover is evaluated here and paints at once, no fade
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            int nav = -1;
+            if (pt.x >= 16 && pt.x <= 206)
+                for (int i = 0; i < 6; i++) {
+                    int ny = 132 + i * 48;
+                    if (pt.y >= ny - 6 && pt.y <= ny + 34) nav = i;
+                }
+            UINT ctl = 0;
+            HWND child = ChildWindowFromPointEx(hwnd, pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+            if (child && child != hwnd && IsOwnerDrawCtl(child) && !IsToggleId(GetDlgCtrlID(child)) && !IsRadioId(GetDlgCtrlID(child)))
+                ctl = (UINT)GetDlgCtrlID(child);
+            if (nav != g_hoverNav) {
+                g_hoverNav = nav;
+                RECT side{0, 0, 222, 700};
+                InvalidateRect(hwnd, &side, FALSE);
+            }
+            if (ctl != g_hoverCtl) {
+                UINT old = g_hoverCtl;
+                g_hoverCtl = ctl;
+                if (old) InvalidateRect(GetDlgItem(hwnd, old), nullptr, FALSE);
+                if (ctl) InvalidateRect(GetDlgItem(hwnd, ctl), nullptr, FALSE);
+            }
+        }
+        return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && (g_hoverNav >= 0 || g_hoverCtl)) {
+            SetCursor(LoadCursorW(nullptr, (LPCWSTR)(uintptr_t)32649)); // IDC_HAND
+            return TRUE;
+        }
+        break;
     case WM_LBUTTONDOWN: {
         int x = (int)LOWORD(lp), y = (int)HIWORD(lp);
         if (x >= 16 && x <= 206) {
@@ -3502,6 +3749,7 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ShowWindow(hwnd, SW_HIDE);
         return 0;
     case WM_DESTROY:
+        KillTimer(hwnd, IDT_UIHOVER);
         g_mainWnd = nullptr;
         return 0;
     }
@@ -3517,7 +3765,7 @@ static void ShowMainWindow() {
         return;
     }
     g_mainWnd = CreateWindowExW(0, L"LilySettingsWindow", L"lily - settings",
-                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                                 g_offscreenUi ? -24000 : CW_USEDEFAULT, g_offscreenUi ? -24000 : CW_USEDEFAULT, 1020, 680,
                                 nullptr, nullptr, g_hInst, nullptr);
     if (!g_mainWnd) return;
@@ -3527,8 +3775,8 @@ static void ShowMainWindow() {
         typedef HRESULT (WINAPI *DwmSetFn)(HWND, DWORD, LPCVOID, DWORD);
         DwmSetFn setAttr = dwm ? (DwmSetFn)GetProcAddress(dwm, "DwmSetWindowAttribute") : nullptr;
         if (setAttr) {
-            BOOL dark = TRUE;
-            COLORREF cap = RGB(20, 20, 25), txt = RGB(220, 220, 228);
+            BOOL dark = g_P.dark ? TRUE : FALSE;
+            COLORREF cap = g_P.side, txt = g_P.text;
             setAttr(g_mainWnd, 20, &dark, sizeof(dark));
             setAttr(g_mainWnd, 35, &cap, sizeof(cap));
             setAttr(g_mainWnd, 36, &txt, sizeof(txt));
@@ -3802,7 +4050,7 @@ static bool RegisterClasses() {
     if (!RegisterClassExW(&ac) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     WNDCLASSEXW mc{};
     mc.cbSize = sizeof(mc); mc.lpfnWndProc = MainUiProc; mc.hInstance = g_hInst;
-    mc.hbrBackground = CreateSolidBrush(RGB(27, 27, 33)); mc.lpszClassName = L"LilySettingsWindow";
+    mc.hbrBackground = CreateSolidBrush(g_P.page); mc.lpszClassName = L"LilySettingsWindow";
     if (!RegisterClassExW(&mc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     return true;
 }
@@ -3915,7 +4163,14 @@ static int RenderUiPages(const std::wstring& dir) {
             while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
             Sleep(10);
         }
-        RedrawWindow(g_mainWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_ERASE);
+        for (int pass = 0; pass < 2; pass++) {
+            RedrawWindow(g_mainWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_ERASE);
+            ULONGLONG until = GetTickCount64() + 350;
+            while (GetTickCount64() < until) {
+                while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+                Sleep(10);
+            }
+        }
         HDC mem = CreateCompatibleDC(scr);
         HBITMAP bmp = CreateCompatibleBitmap(scr, w, h);
         HGDIOBJ old = SelectObject(mem, bmp);
@@ -4146,6 +4401,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
             }
         }
     }
+    if (lpCmdLine) {
+        std::wstring c2 = lpCmdLine;
+        if (c2.find(L"--theme-light") != std::wstring::npos) g_cfg.theme = "light";
+        if (c2.find(L"--theme-dark") != std::wstring::npos) g_cfg.theme = "dark";
+    }
+    InitPalette(g_cfg.theme);
     if (checkMode || g_testMode || g_transcribeMode || meetingTest || annotTest || uiTest || selfTest) {
         // Keep an inherited stdout (terminal / pipe / file). Only attach to the
         // parent console when we were launched with no valid std handle.
