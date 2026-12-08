@@ -1,5 +1,5 @@
 // ui_a.inc: settings window state, the settings file, fonts, anti aliased shapes and the icon set.
-// included from main.cpp after the sakura backdrop code, which provides the Rgb type and the
+// included from main.cpp after the drawing kit, which provides the Rgb type and the
 // Bg* drawing primitives this file builds on.
 
 // ---- state ---------------------------------------------------------------------------------
@@ -224,24 +224,27 @@ static void RRRing(uint32_t* b, int w, int h, int X0, int Y0, int X1, int Y1, in
             }
     }
 }
-// a soft shadow that only paints outside the rectangle, fading over `spread` pixels
+// a soft shadow that only paints outside the shape, fading over `spread` pixels. the falloff is measured from a copy
+// of the shape pushed down by dy, which is what makes it read as light from above
 static void RRShadow(uint32_t* b, int w, int h, int X0, int Y0, int X1, int Y1, int r, Rgb c, float peak, int spread, int dy) {
-    float cx = (X0 + X1) / 2.0f, cy = (Y0 + Y1) / 2.0f + dy, hx = (X1 - X0) / 2.0f, hy = (Y1 - Y0) / 2.0f;
+    r = std::max(0, std::min(r, std::min((X1 - X0) / 2, (Y1 - Y0) / 2)));
+    float cx = (X0 + X1) / 2.0f, cy = (Y0 + Y1) / 2.0f, hx = (X1 - X0) / 2.0f, hy = (Y1 - Y0) / 2.0f;
     auto px = [&](int x, int y) {
-        float sd = SdRR(x + 0.5f, y + 0.5f, cx, cy, hx, hy, (float)r);
+        float sd0 = SdRR(x + 0.5f, y + 0.5f, cx, cy, hx, hy, (float)r);
+        if (sd0 <= -0.5f) return;
+        float sd = SdRR(x + 0.5f, y + 0.5f, cx, cy + dy, hx, hy, (float)r);
         if (sd >= spread) return;
         float k = 1.0f - std::max(0.0f, sd) / (float)spread;
-        PxBlend(b, w, h, x, y, c, peak * k * k);
+        PxBlend(b, w, h, x, y, c, peak * k * k * Clamp01(sd0 + 0.5f));
     };
     int ya = std::max(Y0 - spread, std::max(0, g_clipT)), yb = std::min(Y1 + spread + dy, std::min(h, g_clipB));
     for (int y = ya; y < yb; y++) {
-        bool inside = y >= Y0 && y < Y1;
-        if (inside) {
-            for (int x = std::max(X0 - spread, 0); x < X0; x++) px(x, y);
-            for (int x = X1; x < std::min(X1 + spread, w); x++) px(x, y);
-        } else {
-            for (int x = std::max(X0 - spread, 0); x < std::min(X1 + spread, w); x++) px(x, y);
-        }
+        int xs[2][2];
+        if (y >= Y0 + r && y < Y1 - r) { xs[0][0] = X0 - spread; xs[0][1] = X0; xs[1][0] = X1; xs[1][1] = X1 + spread; }
+        else if (y >= Y0 && y < Y1) { xs[0][0] = X0 - spread; xs[0][1] = X0 + r; xs[1][0] = X1 - r; xs[1][1] = X1 + spread; }
+        else { xs[0][0] = X0 - spread; xs[0][1] = X1 + spread; xs[1][0] = xs[1][1] = 0; }
+        for (int sg = 0; sg < 2; sg++)
+            for (int x = std::max(xs[sg][0], 0); x < std::min(xs[sg][1], w); x++) px(x, y);
     }
 }
 static void StrokeCircle(uint32_t* b, int w, int h, float cx, float cy, float r, float thick, Rgb c, float a = 1.0f) {

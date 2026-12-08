@@ -176,15 +176,13 @@ static bool         g_hasSavedClip = false;
 static DWORD        g_clipSeqAfterPaste = 0;
 static std::wstring g_lastDictation;
 
-// colour tokens, a sakura palette. surfaces are plum-black at night and blush-cream by day,
-// so every layer is a darker or lighter step of the same pink-leaning hue. the accent is
-// blossom pink. its complement on the wheel is leaf green, which is why green means success
-// and nothing else. gold marks work in progress, vermilion marks problems, and wisteria
-// purple marks a meeting. a colour never does two jobs.
+// colour tokens. surfaces are near neutral with a cool lean, every layer one small step from the
+// next, and borders do the separating that shadows would otherwise do. one indigo accent carries the
+// main action and the selection. green means success and nothing else, amber marks work in progress,
+// red marks problems and recordings, and pink marks a meeting. a colour never does two jobs.
 struct Pal {
     COLORREF side, page, card, field, border, border2, btn, btnHover, btnPress, navActive, hover, trackOff;
     COLORREF text, textHi, muted, faint, knob, accent, accentPress, accentHi, onAccent, okBg, okFg, warnBg, listenBg;
-    COLORREF petalA, petalB;
     bool dark;
     COLORREF divider, danger, dangerBg, gold, wisteria, shadow, chip;
 };
@@ -199,23 +197,21 @@ static void InitPalette(const std::string& theme) {
             dark = (v == 0);
     }
     if (dark) {
-        g_P = {RGB(21, 11, 24), RGB(29, 16, 33), RGB(42, 25, 46), RGB(33, 19, 37), RGB(72, 44, 76), RGB(96, 60, 102),
-               RGB(50, 30, 55), RGB(64, 39, 70), RGB(80, 48, 86), RGB(62, 34, 62), RGB(44, 26, 48), RGB(84, 56, 88),
-               RGB(250, 234, 241), RGB(255, 244, 248), RGB(198, 160, 180), RGB(146, 108, 130), RGB(255, 248, 251),
-               RGB(255, 143, 177), RGB(232, 106, 146), RGB(255, 190, 210), RGB(58, 16, 38),
-               RGB(34, 60, 42), RGB(164, 224, 160), RGB(66, 50, 22), RGB(84, 36, 66),
-               RGB(255, 168, 196), RGB(255, 214, 228), true};
-        g_P.divider = RGB(60, 37, 64); g_P.danger = RGB(255, 112, 92); g_P.dangerBg = RGB(72, 30, 28);
-        g_P.gold = RGB(255, 190, 90); g_P.wisteria = RGB(176, 146, 255); g_P.shadow = RGB(0, 0, 0); g_P.chip = RGB(58, 34, 60);
+        g_P = {RGB(13, 13, 16), RGB(18, 18, 22), RGB(26, 26, 32), RGB(21, 21, 26), RGB(42, 42, 52), RGB(66, 66, 80),
+               RGB(34, 34, 42), RGB(44, 44, 54), RGB(54, 54, 66), RGB(38, 38, 54), RGB(30, 30, 38), RGB(70, 70, 84),
+               RGB(224, 224, 234), RGB(245, 245, 250), RGB(148, 148, 166), RGB(102, 102, 120), RGB(255, 255, 255),
+               RGB(108, 110, 244), RGB(88, 90, 224), RGB(138, 140, 250), RGB(255, 255, 255),
+               RGB(24, 54, 40), RGB(120, 214, 150), RGB(64, 48, 20), RGB(36, 36, 70), true};
+        g_P.divider = RGB(36, 36, 44); g_P.danger = RGB(248, 113, 113); g_P.dangerBg = RGB(66, 28, 30);
+        g_P.gold = RGB(251, 191, 36); g_P.wisteria = RGB(244, 114, 182); g_P.shadow = RGB(0, 0, 0); g_P.chip = RGB(40, 40, 50);
     } else {
-        g_P = {RGB(255, 226, 238), RGB(255, 242, 248), RGB(255, 251, 253), RGB(255, 252, 254), RGB(248, 196, 216), RGB(238, 160, 192),
-               RGB(255, 233, 242), RGB(255, 218, 232), RGB(250, 196, 218), RGB(255, 208, 228), RGB(255, 222, 236), RGB(240, 190, 210),
-               RGB(86, 38, 66), RGB(62, 22, 46), RGB(158, 92, 128), RGB(196, 140, 166), RGB(255, 255, 255),
-               RGB(225, 86, 134), RGB(196, 62, 110), RGB(225, 86, 134), RGB(255, 255, 255),
-               RGB(218, 242, 212), RGB(46, 120, 60), RGB(255, 238, 198), RGB(252, 214, 230),
-               RGB(244, 150, 184), RGB(252, 196, 216), false};
-        g_P.divider = RGB(250, 226, 236); g_P.danger = RGB(200, 54, 40); g_P.dangerBg = RGB(255, 226, 220);
-        g_P.gold = RGB(176, 112, 14); g_P.wisteria = RGB(110, 82, 204); g_P.shadow = RGB(210, 110, 156); g_P.chip = RGB(255, 236, 244);
+        g_P = {RGB(240, 240, 244), RGB(249, 249, 251), RGB(255, 255, 255), RGB(255, 255, 255), RGB(226, 226, 233), RGB(204, 204, 216),
+               RGB(255, 255, 255), RGB(244, 244, 248), RGB(234, 234, 240), RGB(228, 228, 240), RGB(236, 236, 242), RGB(206, 206, 218),
+               RGB(52, 52, 64), RGB(20, 20, 30), RGB(106, 106, 122), RGB(152, 152, 166), RGB(255, 255, 255),
+               RGB(79, 70, 229), RGB(67, 56, 202), RGB(99, 91, 240), RGB(255, 255, 255),
+               RGB(220, 242, 228), RGB(28, 118, 68), RGB(255, 240, 212), RGB(226, 225, 252), false};
+        g_P.divider = RGB(236, 236, 241); g_P.danger = RGB(204, 48, 48); g_P.dangerBg = RGB(254, 228, 228);
+        g_P.gold = RGB(176, 108, 10); g_P.wisteria = RGB(190, 38, 120); g_P.shadow = RGB(140, 140, 170); g_P.chip = RGB(238, 238, 244);
     }
 }
 
@@ -837,7 +833,7 @@ static void PasteText(const std::wstring& text, bool forceTerminal = false) {
         SetTimer(g_hwnd, IDT_RESTORE, 600, nullptr);
 }
 
-// overlay pill: a soft capsule with a blossom badge and flowing silk ribbons ----------------
+// overlay pill: a capsule with a voice badge and flowing ribbons ----------------
 // drawn per pixel into a 32 bit surface so every edge is smooth,
 // then handed to UpdateLayeredWindow, which also gives the fade for free.
 static HDC g_pillDc = nullptr;
@@ -878,13 +874,6 @@ static float SegDist(float px, float py, float ax, float ay, float bx, float by)
     float dx = wx - vx * k, dy = wy - vy * k;
     return sqrtf(dx * dx + dy * dy);
 }
-// coverage of a small egg shaped petal centred on cx,cy, turned by ang. s is physical pixels per unit
-static float PetalCov(float px, float py, float cx, float cy, float ang, float a, float b, float s) {
-    float dx = px - cx, dy = py - cy, c = cosf(ang), sn = sinf(ang);
-    float u = dx * c + dy * sn, v = -dx * sn + dy * c;
-    float q = sqrtf((u / a) * (u / a) + (v / b) * (v / b));
-    return Clamp01(0.5f - (q - 1.0f) * std::min(a, b) * s);
-}
 // paints one frame into g_pillBits. state: 1 listening, 2 done, 3 nothing heard, 4 working.
 // everything is designed in logical units and sampled at the physical size, so the bar is crisp at any scale
 static void PaintPillFrame(int state, DWORD now, bool meeting) {
@@ -898,19 +887,18 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
     double elapsed = (double)(now - g_stateStart);
     float t = (float)(now * 0.001);
 
-    F3 base = dk ? F3{33, 17, 39} : F3{255, 247, 251};
-    F3 border = dk ? F3{122, 76, 130} : F3{244, 172, 202};
-    F3 badge = dk ? F3{62, 34, 68} : F3{255, 228, 240};
+    F3 base = dk ? F3{22, 22, 28} : F3{255, 255, 255};
+    F3 border = dk ? F3{62, 62, 78} : F3{220, 220, 232};
+    F3 badge = dk ? F3{38, 38, 68} : F3{236, 236, 252};
     F3 rib[3];
-    if (dk) { rib[0] = {255, 120, 164}; rib[1] = {255, 176, 202}; rib[2] = {255, 222, 236}; }
-    else    { rib[0] = {226, 84, 134};  rib[1] = {244, 138, 176}; rib[2] = {252, 190, 212}; }
+    if (dk) { rib[0] = {129, 132, 252}; rib[1] = {164, 167, 254}; rib[2] = {204, 206, 255}; }
+    else    { rib[0] = {79, 70, 229};   rib[1] = {129, 122, 244}; rib[2] = {184, 180, 250}; }
     F3 mark = rib[0];
     if (meeting) {
-        if (dk) { rib[0] = {176, 146, 255}; rib[1] = {200, 180, 255}; rib[2] = {228, 218, 255}; badge = {52, 40, 90}; }
-        else    { rib[0] = {120, 92, 214};  rib[1] = {164, 136, 236}; rib[2] = {204, 186, 248}; badge = {236, 228, 255}; }
+        if (dk) { rib[0] = {244, 114, 182}; rib[1] = {248, 152, 202}; rib[2] = {252, 196, 226}; badge = {70, 32, 58}; }
+        else    { rib[0] = {190, 38, 120};  rib[1] = {226, 90, 160};  rib[2] = {244, 160, 206}; badge = {252, 230, 242}; }
         mark = rib[0];
     }
-    F3 petalOut = rib[0], petalIn = rib[2];
     if (state == 4) {
         if (dk) { rib[0] = {255, 176, 64}; rib[1] = {255, 204, 112}; rib[2] = {255, 230, 166}; }
         else    { rib[0] = {226, 142, 20}; rib[1] = {244, 178, 70};  rib[2] = {252, 212, 138}; }
@@ -923,7 +911,6 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
         if (dk) { rib[0] = {255, 110, 90}; rib[1] = {255, 150, 130}; rib[2] = {255, 196, 184}; badge = {72, 30, 28}; mark = {255, 112, 92}; }
         else    { rib[0] = {214, 64, 48};  rib[1] = {238, 110, 92};  rib[2] = {248, 162, 148}; badge = {255, 226, 220}; mark = {206, 58, 44}; }
     }
-    const F3 gold = dk ? F3{255, 206, 110} : F3{240, 176, 50};
 
     // ribbon curves, one physical column at a time
     static float yv[3][640], sl[3][640];
@@ -961,7 +948,7 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
             float cov = Clamp01(0.5f - sd * S);
             F3 col = base;
             float shade = 1.0f - ly / H;
-            Blend(col, dk ? F3{70, 40, 78} : F3{255, 255, 255}, shade * 0.35f);
+            Blend(col, dk ? F3{40, 40, 50} : F3{240, 240, 248}, (dk ? shade : 1.0f - shade) * 0.5f);
             Blend(col, border, Clamp01((sd * S + 1.7f) / 1.7f));
 
             float ef = Clamp01((lx - (x0 - 8.0f)) / 12.0f) * Clamp01(((x1 + 8.0f) - lx) / 12.0f);
@@ -973,26 +960,13 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
                     Blend(col, rib[i], Clamp01((wd[i] * 0.5f - d) * S + 0.5f) * ef * ra);
                 }
             }
-            if (state == 1 || state == 4) {
-                for (int k = 0; k < 4; k++) {
-                    float span = x1 - x0 + 24.0f;
-                    float xp = x1 + 6.0f - fmodf(t * (15.0f + 5.0f * k) + k * 43.0f, span);
-                    int cxp = std::max(0, std::min(PW - 1, (int)(xp * S)));
-                    float yp = yv[0][std::min(cxp, 639)] + 4.5f * sinf(t * 2.0f + k * 1.7f) * (k % 2 ? 1 : -1);
-                    float pc = PetalCov(lx, ly, xp, yp, t * 1.8f + k * 2.1f, 3.6f, 2.1f, S);
-                    if (pc > 0) Blend(col, rib[1], pc * 0.95f * Clamp01((xp - x0 + 4.0f) / 12.0f));
-                }
-            }
             if (state == 2) {
-                float e = (float)std::min(1.0, elapsed / 800.0);
-                if (e < 1.0f)
-                    for (int k = 0; k < 7; k++) {
-                        float a = -1.0f + 2.0f * k / 6.0f;
-                        float dist = 18.0f + e * (50.0f + 22.0f * (float)((k * 37) % 10) / 10.0f);
-                        float cxp = bx + cosf(a) * dist, cyp = by + sinf(a) * dist * 0.7f + e * e * 7.0f;
-                        float pc = PetalCov(lx, ly, cxp, cyp, a + e * 6.0f * (k % 2 ? 1.0f : -1.0f), 3.4f, 2.0f, S);
-                        if (pc > 0) Blend(col, rib[1], pc * (1.0f - e) * 0.95f);
-                    }
+                // a ring leaves the badge when the text lands
+                float e = (float)std::min(1.0, elapsed / 700.0);
+                if (e < 1.0f) {
+                    float dxr = lx - bx, dyr = ly - by, rr2 = sqrtf(dxr * dxr + dyr * dyr);
+                    Blend(col, mark, Clamp01(1.3f - fabsf(rr2 - (17.0f + e * 15.0f)) * S) * (1.0f - e) * 0.6f);
+                }
             }
 
             float dxb = lx - bx, dyb = ly - by, rb = sqrtf(dxb * dxb + dyb * dyb);
@@ -1001,24 +975,16 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
                 Blend(col, badge, bcov);
                 Blend(col, border, Clamp01(1.1f - fabsf(rb - 16.4f) * S) * 0.7f);
                 if (state == 1 || state == 4) {
-                    float rot = state == 4 ? t * 5.2f : t * 0.9f + lvl0 * 2.0f;
-                    float Rb = state == 4 ? 9.4f + 0.6f * sinf(t * 8.0f) : 7.4f + 4.4f * lvl0;
-                    float th = atan2f(dyb, dxb) - rot;
-                    float ph2 = 2.5f * th;
-                    float kpk = roundf(ph2 / PI);
-                    float ad = (ph2 - kpk * PI) / 2.5f;
-                    float lobe = sqrtf(fabsf(cosf(ph2)));
-                    float rho = Rb * (0.56f + 0.44f * lobe) - Rb * 0.16f * expf(-ad * ad / 0.03f);
-                    float pcov = Clamp01((rho - rb) * S + 0.5f);
-                    if (pcov > 0) {
-                        float tt = Clamp01(rb / Rb);
-                        F3 pc{petalIn.r + (petalOut.r - petalIn.r) * (1.0f - tt) * 0.9f, petalIn.g + (petalOut.g - petalIn.g) * (1.0f - tt) * 0.9f,
-                              petalIn.b + (petalOut.b - petalIn.b) * (1.0f - tt) * 0.9f};
-                        F3 rim = tt > 0.55f ? petalIn : petalOut;
-                        Blend(pc, rim, (tt > 0.55f ? (tt - 0.55f) * 1.2f : 0.0f) * 0.7f);
-                        Blend(col, pc, pcov);
+                    // three bars that follow the voice, or ripple while the text is worked out
+                    static const float off[3] = {-5.2f, 0.0f, 5.2f}, ph3[3] = {0.0f, 1.7f, 3.4f};
+                    float cov3 = 0.0f;
+                    for (int i = 0; i < 3; i++) {
+                        float hgt = state == 1 ? (2.6f + (3.2f + 6.4f * lvl0) * (0.55f + 0.45f * sinf(t * 7.0f + ph3[i])) * (i == 1 ? 1.25f : 1.0f))
+                                               : (2.8f + 4.6f * (0.5f + 0.5f * sinf(t * 9.0f + ph3[i])));
+                        float d = SegDist(lx, ly, bx + off[i], by - hgt + 1.5f, bx + off[i], by + hgt - 1.5f) - 1.5f;
+                        cov3 = std::max(cov3, Clamp01(0.5f - d * S));
                     }
-                    Blend(col, gold, Clamp01((1.9f - rb) * S + 0.5f));
+                    Blend(col, rib[0], cov3);
                 } else if (state == 2) {
                     float pr = (float)std::min(1.0, elapsed / 260.0);
                     float L1 = 5.66f, L2 = 11.3f, drawn = pr * (L1 + L2);
@@ -3491,10 +3457,10 @@ static void FinishAnnotate(bool cancel) {
     CloseHandle(h);
 }
 
-// ---- anti aliased sakura backdrop ---------------------------------------------------------
-// the window background is rendered in software. a gradient, soft bokeh, two cherry branches and
-// the logo are drawn once into a cached layer. falling petals are composited over a copy of it
-// each tick. every shape is signed distance coverage, so the edges are smooth.
+// ---- anti aliased drawing kit and backdrop ---------------------------------------------------
+// the window is rendered in software into one bitmap. the flat page and sidebar are drawn once into a
+// cached layer, and every frame starts from a copy of it. every shape is signed distance coverage,
+// so the edges are smooth.
 struct Rgb { int r, g, b; };
 static Rgb ToRgb(COLORREF c) { return {(int)GetRValue(c), (int)GetGValue(c), (int)GetBValue(c)}; }
 static Rgb LerpRgb(Rgb a, Rgb b, float k) {
@@ -3551,96 +3517,7 @@ static void BgRoundRect(uint32_t* buf, int w, int h, float x0, float y0, float x
             PxBlend(buf, w, h, x, y, c, Clamp01(0.5f - d));
         }
 }
-// five petals with the little notch in each tip, deeper pink toward the heart
-static void BgBlossom(uint32_t* buf, int w, int h, float cx, float cy, float R, float rot, Rgb outer, Rgb inner, Rgb heart, float alpha) {
-    const float PI = 3.14159265f;
-    int xa, ya, xb, yb;
-    BgBox(w, h, cx - R - 2, cy - R - 2, cx + R + 2, cy + R + 2, xa, ya, xb, yb);
-    for (int y = ya; y <= yb; y++)
-        for (int x = xa; x <= xb; x++) {
-            float dx = x + 0.5f - cx, dy = y + 0.5f - cy, rr = sqrtf(dx * dx + dy * dy);
-            float ph = 2.5f * (atan2f(dy, dx) - rot);
-            float k = roundf(ph / PI), ad = (ph - k * PI) / 2.5f;
-            float rho = R * (0.55f + 0.45f * sqrtf(fabsf(cosf(ph)))) - R * 0.15f * expf(-ad * ad / 0.02f);
-            float cov = Clamp01(rho - rr + 0.5f);
-            if (cov <= 0) continue;
-            float tt = Clamp01(rr / R);
-            Rgb c = LerpRgb(inner, outer, powf(tt, 0.85f));
-            PxBlend(buf, w, h, x, y, c, cov * alpha);
-        }
-    // stamens and the heart
-    for (int k = 0; k < 5; k++) {
-        float a = rot + k * 1.25664f + 0.628f;
-        BgDisc(buf, w, h, cx + cosf(a) * R * 0.34f, cy + sinf(a) * R * 0.34f, std::max(0.8f, R * 0.055f), 1.0f, heart, alpha);
-    }
-    BgDisc(buf, w, h, cx, cy, std::max(1.2f, R * 0.11f), 1.0f, heart, alpha);
-}
-// a falling petal: egg shaped, pointed at the base, notched at the tip. soft > 1 blurs the edge
-static void BgPetal(uint32_t* buf, int w, int h, float cx, float cy, float len, float wid, float ang, Rgb tip, Rgb basec, float alpha, float soft) {
-    float rm = len * 0.75f + soft * 2 + 2;
-    int xa, ya, xb, yb;
-    BgBox(w, h, cx - rm, cy - rm, cx + rm, cy + rm, xa, ya, xb, yb);
-    float ca = cosf(ang), sa = sinf(ang);
-    for (int y = ya; y <= yb; y++)
-        for (int x = xa; x <= xb; x++) {
-            float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
-            float u = (dx * ca + dy * sa) / len + 0.5f, v = -dx * sa + dy * ca;
-            if (u < -0.08f || u > 1.08f) continue;
-            float uc = Clamp01(u);
-            float s2 = uc < 0.62f ? (uc - 0.62f) / 0.62f : (uc - 0.62f) / 0.38f;
-            float hw = wid * 0.5f * sqrtf(std::max(0.0f, 1.0f - s2 * s2));
-            float d = (fabsf(v) - hw) * 0.8f;
-            if (u < 0 || u > 1) d = std::max(d, (u < 0 ? -u : u - 1.0f) * len);
-            float cov = Clamp01(0.5f - d / soft);
-            if (u > 0.84f) cov *= Clamp01((fabsf(v) - wid * 0.2f * Clamp01((u - 0.84f) / 0.16f)) / soft + 0.5f);
-            if (cov <= 0) continue;
-            PxBlend(buf, w, h, x, y, LerpRgb(basec, tip, uc), cov * alpha);
-        }
-}
-struct P2 { float x, y; };
-static P2 Bez3(P2 a, P2 b, P2 c, P2 d, float t) {
-    float u = 1 - t, k0 = u * u * u, k1 = 3 * u * u * t, k2 = 3 * u * t * t, k3 = t * t * t;
-    return {k0 * a.x + k1 * b.x + k2 * c.x + k3 * d.x, k0 * a.y + k1 * b.y + k2 * c.y + k3 * d.y};
-}
-static void BgTwig(uint32_t* buf, int w, int h, P2 a, P2 b, P2 c, P2 d, float r0, float r1, Rgb wood) {
-    P2 prev = a;
-    for (int i = 1; i <= 22; i++) {
-        P2 q = Bez3(a, b, c, d, i / 22.0f);
-        BgCapsule(buf, w, h, prev.x, prev.y, r0 + (r1 - r0) * (i - 1) / 22.0f, q.x, q.y, r0 + (r1 - r0) * i / 22.0f, wood);
-        prev = q;
-    }
-}
 static float g_ui = 1.0f; // physical pixels per logical pixel, from the monitor dpi
-struct Petal { float x, y, vx, vy, rot, vr, len, phase; int tone; };
-static std::vector<Petal> g_petals;
-static uint32_t g_petalSeed = 12345;
-static float PetalRand() { g_petalSeed = g_petalSeed * 1664525u + 1013904223u; return (g_petalSeed >> 8) / 16777216.0f; }
-static void SpawnPetal(Petal& p, int w, int h, bool anywhere) {
-    float d = PetalRand();
-    p.len = 9.0f + d * d * 24.0f;
-    if (anywhere) { p.x = PetalRand() * w; p.y = PetalRand() * h; }
-    else if (PetalRand() < 0.3f) { p.x = -40.0f; p.y = PetalRand() * h * 0.7f; }
-    else { p.x = PetalRand() * (w + 60) - 40.0f; p.y = -40.0f - PetalRand() * 80.0f; }
-    p.vy = 0.55f + p.len * 0.03f + PetalRand() * 0.5f;
-    p.vx = 0.45f + PetalRand() * 0.9f + p.len * 0.02f;   // a steady breeze from the left
-    p.rot = PetalRand() * 6.28f;
-    p.vr = (PetalRand() - 0.5f) * 0.07f;
-    p.phase = PetalRand() * 6.28f;
-    p.tone = PetalRand() > 0.45f ? 1 : 0;
-}
-static void InitPetals(int w, int h) {
-    g_petals.assign(28, Petal{});
-    for (auto& p : g_petals) SpawnPetal(p, w, h, true);
-}
-static void StepPetals(int w, int h, float dt = 1.0f) { // dt is in 40 ms frames, so the drift speed does not depend on the frame rate
-    for (auto& p : g_petals) {
-        p.phase += 0.045f * dt;
-        p.x += (p.vx + sinf(p.phase) * 0.6f) * g_ui * dt;
-        p.y += p.vy * g_ui * dt;
-        p.rot += p.vr * dt;
-        if (p.y > h + 40 || p.x > w + 50) SpawnPetal(p, w, h, false);
-    }
-}
 static std::vector<uint32_t> g_bgStatic;
 static HDC g_bgDc = nullptr;
 static HBITMAP g_bgBmp = nullptr;
@@ -3653,56 +3530,14 @@ static void BuildBackdrop(int w, int h) {
     g_bgStatic.assign((size_t)w * h, 0);
     uint32_t* b = g_bgStatic.data();
     const bool dk = g_P.dark;
-    Rgb pageT = dk ? Rgb{37, 20, 43} : Rgb{255, 233, 243}, pageB = dk ? Rgb{26, 14, 31} : Rgb{255, 248, 252};
-    Rgb sideT = dk ? Rgb{27, 14, 32} : Rgb{255, 206, 227}, sideB = dk ? Rgb{18, 9, 22} : Rgb{255, 236, 245};
-    Rgb edge = ToRgb(g_P.border);
-    for (int y = 0; y < h; y++) {
-        float yk = h > 1 ? (float)y / (h - 1) : 0.0f;
-        Rgb pc = LerpRgb(pageT, pageB, yk), sc = LerpRgb(sideT, sideB, yk);
-        uint32_t pv = ((uint32_t)pc.r << 16) | ((uint32_t)pc.g << 8) | (uint32_t)pc.b;
-        uint32_t sv = ((uint32_t)sc.r << 16) | ((uint32_t)sc.g << 8) | (uint32_t)sc.b;
-        uint32_t ev = ((uint32_t)edge.r << 16) | ((uint32_t)edge.g << 8) | (uint32_t)edge.b;
+    (void)dk;
+    Rgb pageC = ToRgb(g_P.page), sideC = ToRgb(g_P.side), edge = ToRgb(g_P.border);
+    uint32_t pv = ((uint32_t)pageC.r << 16) | ((uint32_t)pageC.g << 8) | (uint32_t)pageC.b;
+    uint32_t sv = ((uint32_t)sideC.r << 16) | ((uint32_t)sideC.g << 8) | (uint32_t)sideC.b;
+    uint32_t ev = ((uint32_t)edge.r << 16) | ((uint32_t)edge.g << 8) | (uint32_t)edge.b;
+    for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) b[(size_t)y * w + x] = x < SB - 1 ? sv : (x == SB - 1 ? ev : pv);
-    }
-    // soft out of focus lights in the page, the way an anime sky has them
-    g_clipL = SB; g_clipR = 1 << 20;
-    const Rgb bokehA = dk ? Rgb{255, 143, 177} : Rgb{255, 255, 255}, bokehB = dk ? Rgb{255, 190, 214} : Rgb{255, 190, 214};
-    const struct { float fx, y, r, a; int tone; } bokeh[] = {
-        {0.60f, 150, 46, 0.30f, 0}, {0.80f, 238, 30, 0.26f, 1}, {0.93f, 120, 26, 0.30f, 0}, {0.52f, 560, 40, 0.24f, 1},
-        {0.88f, 470, 58, 0.22f, 0}, {0.70f, 640, 26, 0.26f, 1}, {0.97f, 600, 34, 0.24f, 0}, {0.46f, 330, 22, 0.22f, 1}};
-    for (auto& o : bokeh) BgDisc(b, w, h, o.fx * w, K(o.y), K(o.r), K(o.r) * 0.7f, o.tone ? bokehB : bokehA, dk ? o.a * 0.45f : o.a);
-    const Rgb wood = dk ? Rgb{140, 90, 104} : Rgb{118, 74, 82};
-    const Rgb bOut = dk ? Rgb{255, 214, 230} : Rgb{250, 164, 200}, bIn = dk ? Rgb{240, 120, 162} : Rgb{226, 84, 134};
-    const Rgb heart = dk ? Rgb{255, 196, 120} : Rgb{206, 52, 104};
-    // a branch coming in from the top right corner of the page
-    {
-        float W = (float)w;
-        BgTwig(b, w, h, {W + K(30), -K(24)}, {W - K(140), K(6)}, {W - K(260), K(40)}, {W - K(330), K(104)}, K(6.0f), K(1.6f), wood);
-        BgTwig(b, w, h, {W - K(150), K(8)}, {W - K(170), K(50)}, {W - K(190), K(90)}, {W - K(202), K(130)}, K(3.0f), K(1.1f), wood);
-        BgTwig(b, w, h, {W - K(84), -K(2)}, {W - K(92), K(38)}, {W - K(80), K(70)}, {W - K(98), K(104)}, K(3.0f), K(1.1f), wood);
-        const struct { float dx, y, r, rot; } bl[] = {
-            {318, 100, 11, 0.3f}, {288, 82, 17, 0.2f},
-            {246, 56, 16, 1.4f}, {204, 128, 12, 0.9f}, {196, 94, 14, 2.3f}, {168, 52, 15, 0.5f}, {132, 62, 13, 1.7f},
-            {112, 30, 14, 0.1f}, {96, 106, 12, 1.2f}, {72, 24, 17, 2.6f}, {150, 14, 11, 0.8f}, {212, 62, 11, 1.9f}};
-        for (auto& o : bl) BgBlossom(b, w, h, W - K(o.dx), K(o.y), K(o.r), o.rot, bOut, bIn, heart, 1.0f);
-        const struct { float dx, y; } buds[] = {{262, 30}, {306, 66}, {186, 20}, {128, 88}, {60, 60}};
-        for (auto& o : buds) BgDisc(b, w, h, W - K(o.dx), K(o.y), K(3.6f), 1.0f, bIn, 1.0f);
-    }
-    // and one climbing along the sidebar, above the footer, when the window is tall enough to leave room
-    g_clipL = 0; g_clipR = SB - 1;
-    if (h >= (int)K(600)) {
-        float H = (float)h;
-        BgTwig(b, w, h, {-K(14), H - K(126)}, {K(50), H - K(150)}, {K(120), H - K(176)}, {K(206), H - K(236)}, K(5.0f), K(1.6f), wood);
-        BgTwig(b, w, h, {K(116), H - K(176)}, {K(134), H - K(160)}, {K(146), H - K(148)}, {K(154), H - K(138)}, K(2.6f), K(1.0f), wood);
-        BgTwig(b, w, h, {K(74), H - K(163)}, {K(76), H - K(180)}, {K(80), H - K(194)}, {K(82), H - K(206)}, K(2.4f), K(1.0f), wood);
-        const struct { float x, dy, r, rot; } bl[] = {
-            {30, 146, 11, 0.4f}, {72, 168, 9, 1.2f}, {118, 178, 12, 0.9f}, {160, 208, 11, 2.0f}, {200, 234, 13, 0.1f},
-            {154, 138, 9, 1.5f}, {82, 206, 10, 0.6f}, {188, 196, 8, 2.2f}};
-        for (auto& o : bl) BgBlossom(b, w, h, K(o.x), H - K(o.dy), K(o.r), o.rot, bOut, bIn, heart, 1.0f);
-        const struct { float x, dy; } buds[] = {{10, 132}, {98, 186}, {140, 190}, {176, 222}};
-        for (auto& o : buds) BgDisc(b, w, h, K(o.x), H - K(o.dy), K(3.4f), 1.0f, bIn, 1.0f);
-    }
-    g_clipL = 0; g_clipR = 1 << 20;
+    (void)K;
 }
 static void EnsureBackdrop(int w, int h) {
     if (w <= 0 || h <= 0) return;
@@ -3722,17 +3557,6 @@ static void EnsureBackdrop(int w, int h) {
     ReleaseDC(nullptr, scr);
     g_bgW = w; g_bgH = h;
     BuildBackdrop(w, h);
-}
-static void DrawFallingPetals(int w, int h) {
-    const bool dk = g_P.dark;
-    const Rgb tipA = dk ? Rgb{255, 206, 224} : Rgb{255, 196, 218}, baseA = dk ? Rgb{240, 130, 170} : Rgb{240, 132, 172};
-    const Rgb tipB = dk ? Rgb{255, 168, 198} : Rgb{248, 150, 186}, baseB = dk ? Rgb{226, 100, 146} : Rgb{226, 96, 144};
-    g_clipL = 0; g_clipR = 1 << 20;
-    for (auto& p : g_petals) {
-        bool big = p.len > 24.0f;
-        BgPetal(g_bgBits, w, h, p.x, p.y, p.len * g_ui, p.len * 0.62f * g_ui, p.rot, p.tone ? tipB : tipA, p.tone ? baseB : baseA,
-                big ? 0.55f : 0.93f, big ? 3.2f : 1.0f);
-    }
 }
 // the settings window: state and drawing kit, row model, pages, then the window itself
 #include "ui_a.inc"
@@ -4172,6 +3996,8 @@ static int RenderUiPages(const std::wstring& dir) {
         HDC mem = CreateCompatibleDC(scr);
         HBITMAP bmp = CreateCompatibleBitmap(scr, w, h);
         HGDIOBJ old = SelectObject(mem, bmp);
+        PrintWindow(g_mainWnd, mem, 2); // the first call wakes the compositor, the second one is the picture
+        PumpFor(300);
         PrintWindow(g_mainWnd, mem, 2);
         SelectObject(mem, old);
         SaveBitmapAsBmp(bmp, dir + L"\\" + name + L".bmp");

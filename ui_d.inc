@@ -10,7 +10,7 @@ static const wchar_t* kSubs[PG_COUNT] = {
     L"Recorded and transcribed on this computer.",
     L"Draw on the screen and talk. lily keeps both.",
     L"Choose how speech becomes text.",
-    L"Unfinished. These can change or break.",
+    L"Unfinished. These can change.",
     L"",
 };
 static HBRUSH g_fieldBrush = nullptr;
@@ -20,6 +20,7 @@ static RECT g_listRect{}, g_detailRect{};
 static bool g_edShown[IDC_ED_COUNT - IDC_ED_HIST];
 static RECT g_edRect[IDC_ED_COUNT - IDC_ED_HIST];
 
+static ULONGLONG g_lastUiInput = 0; // when the pointer or keyboard last did anything, so an idle window can stop redrawing
 static int g_pendingEditKey = -1; // an edit box that was tabbed to while scrolled out of view, focused once it is on screen
 static void PlaceEdit(UINT id, int x, int y, int w, int h) {
     int i = (int)(id - IDC_ED_HIST);
@@ -120,9 +121,7 @@ static void SwitchPage(int page) {
 static void DrawSidebar() {
     int SB = U(244);
     int lx = U(24), ly = U(24), ls = U(40);
-    RRShadow(UB, UW, UH, lx, ly, lx + ls, ly + ls, U(12), Col(g_P.shadow), g_P.dark ? 0.35f : 0.25f, U(8), U(2));
-    RRFill(UB, UW, UH, lx, ly, lx + ls, ly + ls, U(12), Col(g_P.accent));
-    BgBlossom(UB, UW, UH, lx + ls / 2.0f, ly + ls / 2.0f, Uf(14.5f), -1.5708f, Rgb{255, 255, 255}, Rgb{255, 226, 238}, Col(g_P.accentPress), 1.0f);
+    DrawLogoMark(lx, ly, ls, true);
     Tx(L"lily", lx + ls + U(14), ly - U(3), U(120), U(28), g_fBrand, g_P.textHi, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
     Tx(L"Local dictation", lx + ls + U(14), ly + U(24), U(140), U(18), g_fCap, g_P.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
     int navTop = U(112), footTop = UH - U(116);
@@ -265,7 +264,6 @@ static void PaintWindow(int w, int h) {
     if (!g_bgBits) return;
     GdiFlush();
     memcpy(g_bgBits, g_bgStatic.data(), g_bgStatic.size() * sizeof(uint32_t));
-    DrawFallingPetals(g_bgW, g_bgH);
     UB = g_bgBits; UW = w; UH = h; g_dc = g_bgDc;
     g_hits.clear();
     g_text.clear();
@@ -453,6 +451,7 @@ static void UpdateHover() {
     }
 }
 static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg != WM_TIMER && ((msg >= WM_KEYFIRST && msg <= WM_MOUSELAST) || msg >= WM_APP)) g_lastUiInput = GetTickCount64();
     if (msg == WM_CTLCOLOREDIT) {
         HDC dc = (HDC)wp;
         SetTextColor(dc, g_P.textHi);
@@ -588,28 +587,21 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER:
         if (wp == IDT_UIHOVER) {
-            static int tick = 0, still = 0;
-            static ULONGLONG lastStep = 0;
+            static int tick = 0;
             static POINT lastPt{-9, -9};
             tick++;
-            // the petals only drift while the window is in front. a window left open behind others costs nothing
+            // the window redraws while something moves or the pointer does. an idle one wakes a few times a second
             bool active = g_offscreenUi || g_headless || GetForegroundWindow() == hwnd || g_toast.live;
             if (!active && tick % 12 != 0) return 0;
             if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
                 RECT cr{};
                 GetClientRect(hwnd, &cr);
-                if (g_petals.empty()) InitPetals(cr.right, cr.bottom);
-                if (g_reduceMotion && !g_pop.open && !g_toast.live && !g_capTarget && !g_offscreenUi && tick % 4) return 0; // nothing moves, so only redraw for the pointer
-                ULONGLONG nowMs = GetTickCount64();
-                float dt = lastStep ? std::min(6.0f, (float)(nowMs - lastStep) / 40.0f) : 1.0f;
-                lastStep = nowMs;
                 POINT pt{};
                 GetCursorPos(&pt);
-                still = (pt.x == lastPt.x && pt.y == lastPt.y) ? still + 1 : 0;
+                ULONGLONG nowMs = GetTickCount64();
+                if (pt.x != lastPt.x || pt.y != lastPt.y || g_pop.open || g_toast.live || g_capTarget) g_lastUiInput = nowMs;
                 lastPt = pt;
-                // a still pointer and no popup: half the frames are enough for slow falling petals
-                if (still > 40 && !g_pop.open && !g_toast.live && !g_capTarget && !g_offscreenUi && tick % 2) return 0;
-                if (!g_reduceMotion) StepPetals(cr.right, cr.bottom, dt);
+                if (!g_offscreenUi && !g_headless && nowMs - g_lastUiInput > 1500 && tick % 10) return 0;
                 ScreenToClient(hwnd, &pt);
                 if (!g_pinMouse) {
                     g_mouse = pt;

@@ -155,7 +155,7 @@ static void RowsGeneral() {
         Choice(IC_SPEAKER, L"Sound volume", L"Cues never get louder than half scale.", Opts({L"25%", L"50%", L"75%", L"100%"}),
                []() { return g_cfg.soundVolume <= 25 ? 0 : g_cfg.soundVolume <= 50 ? 1 : g_cfg.soundVolume <= 75 ? 2 : 3; },
                [](int i) { g_cfg.soundVolume = (i + 1) * 25; g_cueSig.clear(); PlayCue(0); });
-    Choice(IC_PALETTE, L"Appearance", L"Day sakura is light and pink, night sakura is plum and dark.", Opts({L"Day sakura", L"Night sakura", L"Match Windows"}),
+    Choice(IC_PALETTE, L"Appearance", L"Light or dark, or follow what Windows uses.", Opts({L"Light", L"Dark", L"Match Windows"}),
            []() { return g_cfg.theme == "light" ? 0 : g_cfg.theme == "dark" ? 1 : 2; },
            [](int i) { g_cfg.theme = i == 0 ? "light" : i == 1 ? "dark" : "auto"; ApplyTheme(); });
     Buttons(IC_DOC, L"Settings file", L"Everything here is saved to lily.ini next to lily.exe.", {Btn{L"Open lily.ini", []() { OpenFileIn(g_cfg.configPath, false); }, 0, IC_EXTERNAL}});
@@ -660,13 +660,25 @@ static void DrawLabsPage(int x0, int x1, int top, int bottom) {
     g_contentH += U(12);
 }
 
+// the mark: five bars shaped like a spoken phrase, on an accent tile
+static void DrawLogoMark(int x, int y, int size, bool shadow) {
+    float k = size / 40.0f;
+    int rad = (int)lroundf(12 * k);
+    if (shadow) RRShadow(UB, UW, UH, x, y, x + size, y + size, rad, Col(g_P.shadow), g_P.dark ? 0.35f : 0.20f, (int)lroundf(8 * k), (int)lroundf(2 * k));
+    RRFill(UB, UW, UH, x, y, x + size, y + size, rad, Col(g_P.accent));
+    static const float hh[5] = {5.0f, 9.0f, 13.0f, 9.0f, 5.0f};
+    float cx = x + size / 2.0f, cy = y + size / 2.0f;
+    for (int i = 0; i < 5; i++) {
+        float bx0 = cx + (i - 2) * 6.0f * k;
+        BgRoundRect(UB, UW, UH, bx0 - 1.9f * k, cy - hh[i] * k, bx0 + 1.9f * k, cy + hh[i] * k, 1.9f * k, Rgb{255, 255, 255});
+    }
+}
+
 // ---- welcome ---------------------------------------------------------------------------------------------------------------
 static void DrawWelcome(int x0, int x1, int top, int bottom) {
     (void)bottom;
     int cx = (x0 + x1) / 2, y = top + U(8);
-    BgDisc(UB, UW, UH, (float)cx, (float)y + Uf(52), Uf(78), Uf(40), Col(g_P.accentHi), 0.22f);
-    BgBlossom(UB, UW, UH, (float)cx, (float)y + Uf(52), Uf(48), -1.5708f, Col(g_P.dark ? RGB(255, 214, 230) : RGB(250, 164, 200)),
-              Col(g_P.dark ? RGB(240, 120, 162) : RGB(226, 84, 134)), Col(g_P.dark ? RGB(255, 196, 120) : RGB(206, 52, 104)), 1.0f);
+    DrawLogoMark(cx - U(44), y + U(8), U(88), true);
     y += U(130);
     Tx(L"lily is ready", cx - U(300), y, U(600), U(46), g_fHero, g_P.textHi, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     y += U(58);
@@ -682,7 +694,7 @@ static void DrawWelcome(int x0, int x1, int top, int bottom) {
     int cw = TextW(g_dc, chip, g_fBody) + U(56);
     RRFill(UB, UW, UH, cx - cw / 2, y, cx + cw / 2, y + U(36), U(18), Col(g_P.chip));
     RRRing(UB, UW, UH, cx - cw / 2, y, cx + cw / 2, y + U(36), U(18), 1.0f, Col(g_P.border));
-    BgBlossom(UB, UW, UH, (float)(cx - cw / 2) + Uf(22), (float)y + Uf(18), Uf(7.5f), -1.5708f, Col(g_P.dark ? RGB(255, 214, 230) : RGB(250, 164, 200)), Col(g_P.accent), Col(g_P.accentPress), 1.0f);
+    BgDisc(UB, UW, UH, (float)(cx - cw / 2) + Uf(22), (float)y + Uf(18), Uf(3.5f), 1.0f, Col(g_P.accent), 1.0f);
     Tx(chip, cx - cw / 2 + U(38), y, cw - U(48), U(36), g_fBody, g_P.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     y += U(64);
     Tx(L"Open lily when your computer starts?", cx - U(330), y, U(430), U(40), g_fRow, g_P.textHi, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);

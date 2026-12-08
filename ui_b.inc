@@ -15,7 +15,7 @@ static std::wstring g_tryResult;
 static bool g_tryDirty = true;
 static POINT g_mouse = {-1, -1};
 static bool g_pinMouse = false; // the render mode pins the pointer to show a hover state
-static bool g_reduceMotion = false; // windows is set to show no animations: petals hold still and switches snap
+static bool g_reduceMotion = false; // windows is set to show no animations: switches snap instead of sliding
 static void PlaceEdit(UINT id, int x, int y, int w, int h);
 static void SwitchPage(int page);
 static HWND g_ed[IDC_ED_COUNT - IDC_ED_HIST];

@@ -4,7 +4,7 @@ lily is a small dictation app for windows. it sits in the tray, you hold a key a
 
 idle private memory measures about 5 mb and the exe is about 960 kb. that is the reason the app exists. most dictation tools load a speech model into ram and keep it there, so you pay for it all day whether you dictate or not. lily uses the recognizer windows already ships. there is nothing to download. nothing loads at startup. a neural engine is there when you want better accuracy, and it loads on first use and unloads again after it sits idle.
 
-![the settings window, day sakura](docs/general-light.png)
+![the settings window, light](docs/general-light.png)
 
 ## quick start
 
@@ -17,7 +17,7 @@ you need windows 10 or 11, a microphone, and a speech recognizer installed for y
 
 ## the bar
 
-while you talk, a soft capsule slips in at the top of the screen. a blossom sits on the left and opens a little wider when you speak up. three ribbons flow across the rest. they swell with your voice, loudest in the middle, with older sound spreading outward. a few petals ride along. gold ribbons and a spinning blossom mean the text is being worked out. when the paste lands, the badge turns green with a tick and a puff of petals flies off. a red cross with a short shake means lily heard nothing. meetings turn the ribbons purple. clicks pass through the bar and it never takes focus. it follows the theme and scales with the display.
+while you talk, a capsule slips in at the top of the screen. a round badge with three bars sits on the left, and the bars move with your voice. three ribbons flow across the rest. they swell as you speak, loudest in the middle, with older sound spreading outward. amber ribbons and rippling bars mean the text is being worked out. when the paste lands, the badge turns green with a tick, then a ring leaves it. a red cross with a short shake means lily heard nothing. meetings turn the ribbons pink. clicks pass through the bar and it never takes focus. it follows the theme and scales with the display.
 
 ![the bar in all of its states](docs/bar.png)
 
@@ -29,13 +29,13 @@ every screen is built from the same few parts, so once you know one you know all
 
 ![the output page with the live try box](docs/output.png)
 
-the look is a sakura theme, light pink by default. the page is a soft pink gradient with out of focus lights. a cherry branch comes in from the top right and a smaller one runs along the sidebar. petals drift across on a light breeze, and the large ones are blurred the way a foreground petal is in an anime sky. shapes and icons are drawn with smooth edges at the real pixel size of your display. the night version keeps all of it in plum and dark.
+the look is plain on purpose. surfaces are near neutral, each layer one small step from the next, and thin borders do the separating. one indigo accent marks the main action. it also marks what is selected. shapes and icons are drawn with smooth edges at the real pixel size of your display. the dark version keeps the layout, with the same accent.
 
-![the settings window, night sakura](docs/general-night.png)
+![the settings window, dark](docs/general-night.png)
 
-colours keep one job each, which makes a screen easy to read at a glance. pink is the main action, green is success, gold is work in progress, red is a problem or a recording, and purple is a meeting. hover is instant, controls show a hand cursor, and destructive buttons are red. deleting a dictation or a meeting shows an undo for a few seconds instead of asking first.
+colours keep one job each, which makes a screen easy to read at a glance. indigo is the main action, green is success, amber is work in progress, red is a problem or a recording, and pink is a meeting. hover is instant, controls show a hand cursor, and destructive buttons are red. deleting a dictation or a meeting shows an undo for a few seconds instead of asking first.
 
-petals only move while the window is in front, and half as often when the pointer is still. if windows is set to show no animations, they hold still and the switches snap. a frame takes about 8 ms. an idle window costs nothing.
+nothing on the page moves except the controls you touch. the window only redraws while the pointer or the keyboard is active, then wakes a few times a second. if windows is set to show no animations, the switches snap. a frame takes about 9 ms. an idle window costs nothing.
 
 ## shortcuts and the microphone
 
