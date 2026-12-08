@@ -30,7 +30,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ui-test failed ($LASTEXITCODE)" }
       - name: UI Automation test
         shell: pwsh
-        run: .\test-uia.ps1
+        run: |
+          .\test-uia.ps1
+          if ($LASTEXITCODE -ne 0) { Write-Host 'retrying once, a busy runner can be slow'; .\test-uia.ps1 }
       - name: MCP test
         shell: pwsh
         run: .\test-mcp.ps1

@@ -412,9 +412,9 @@ static void ListPane(const RECT& pane, int count, int itemH, int& scroll, int hi
 static void DrawListItem(const RECT& ir, bool sel, bool hot, const std::wstring& title, const std::wstring& sub, const std::wstring& right, int icon) {
     RECT r = RC(ir.left + U(6), ir.top + U(3), ir.right - U(6), ir.bottom - U(3));
     if (sel) {
-        RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(12), Col(g_P.navActive));
+        RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(8), Col(g_P.navActive));
         RRFill(UB, UW, UH, r.left, r.top + U(14), r.left + U(3), r.bottom - U(14), U(2), Col(g_P.accent));
-    } else if (hot) RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(12), Col(g_P.hover));
+    } else if (hot) RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(8), Col(g_P.hover));
     int x = r.left + U(16);
     if (icon != IC_NONE) { DrawIcon(UB, UW, UH, icon, (float)x + Uf(9), (float)(r.top + r.bottom) / 2 - Uf(1), Uf(18), Col(g_P.muted)); x += U(30); }
     int rw = right.empty() ? 0 : TextW(g_dc, right, g_fCap) + U(8);
@@ -466,7 +466,7 @@ static void DrawDetail(const RECT& card, const std::wstring& title, const std::w
     if (dropIcons) for (auto& b : btns) b.icon = -1;
     for (size_t b = btns.size(); b-- > 0;) {
         int bw = ButtonW(btns[b].label, btns[b].icon);
-        RECT br = RC(bx - bw, card.bottom - barH + (barH - U(36)) / 2, bx, card.bottom - barH + (barH - U(36)) / 2 + U(36));
+        RECT br = RC(bx - bw, card.bottom - barH + (barH - U(32)) / 2, bx, card.bottom - barH + (barH - U(32)) / 2 + U(32));
         DrawButton(br, btns[b].label, btns[b].variant, keyBase + (int)b, btns[b].fn, btns[b].icon);
         bx -= bw + U(8);
     }
@@ -480,7 +480,7 @@ static void DrawEmptyState(const RECT& area, int icon, const std::wstring& head,
     Tx(body, cx - U(260), cy + U(74), U(520), U(44), g_fBody, g_P.muted, DT_CENTER | DT_TOP | DT_WORDBREAK);
     if (!btn.empty()) {
         int bw = ButtonW(btn, -1);
-        DrawButton(RC(cx - bw / 2, cy + U(126), cx + bw / 2, cy + U(126) + U(38)), btn, 1, key, act);
+        DrawButton(RC(cx - bw / 2, cy + U(126), cx + bw / 2, cy + U(126) + U(34)), btn, 1, key, act);
     }
 }
 
@@ -608,11 +608,11 @@ static void DrawLabsPage(int x0, int x1, int top, int bottom) {
         RECT r = RC(cx, y, cx + w, y + U(32));
         int key = 6000 + c;
         bool on = g_labCat == c, hot = Hot(key);
-        RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(16), Col(on ? g_P.navActive : (hot ? g_P.hover : g_P.card)));
+        RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(10), Col(on ? g_P.navActive : (hot ? g_P.hover : g_P.card)));
         RRRing(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(16), on ? std::max(1.5f, Uf(1.5f)) : 1.0f, Col(on ? g_P.accent : g_P.border));
         Tx(label, r.left + U(14), r.top, w, U(32), g_fCapB, on ? g_P.textHi : g_P.muted);
         Tx(count, r.right - U(14) - TextW(g_dc, count, g_fCap), r.top, TextW(g_dc, count, g_fCap) + 2, U(32), g_fCap, g_P.muted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        if (g_focusKey == key) FocusRing(r, U(16));
+        if (g_focusKey == key) FocusRing(r, U(10));
         int cc = c;
         AddHit(r, key, HK_CHIP, [cc]() { g_labCat = cc; });
         A11y(key, label + L", " + count, UIA_TabItemControlTypeId, on ? 1 : 0);
@@ -631,8 +631,8 @@ static void DrawLabsPage(int x0, int x1, int top, int bottom) {
         bool hot = Hot(key);
         if (r.bottom < g_viewTop || r.top > g_viewBot) continue;
         DrawCard(r.left, r.top, r.right, r.bottom);
-        if (hot) RRRing(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(16), std::max(1.5f, Uf(1.5f)), Col(g_P.accent), 0.6f);
-        RRFill(UB, UW, UH, r.left + U(18), r.top + U(18), r.left + U(58), r.top + U(58), U(12), Col(g_P.chip));
+        if (hot) RRRing(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(10), std::max(1.5f, Uf(1.5f)), Col(g_P.accent), 0.6f);
+        RRFill(UB, UW, UH, r.left + U(18), r.top + U(18), r.left + U(58), r.top + U(58), U(8), Col(g_P.chip));
         DrawIcon(UB, UW, UH, l.icon, (float)r.left + Uf(38), (float)r.top + Uf(38), Uf(22), Col(g_P.accent));
         float& a = g_anim[key];
         float tgt = *l.flag ? 1.0f : 0.0f;
@@ -642,7 +642,7 @@ static void DrawLabsPage(int x0, int x1, int top, int bottom) {
         Tx(l.title, r.left + U(72), r.top + U(18), r.right - r.left - U(72) - U(84), U(24), g_fRow, g_P.textHi);
         Tx(l.cat, r.left + U(72), r.top + U(42), U(160), U(18), g_fCap, g_P.muted);
         Tx(l.desc, r.left + U(18), r.top + U(70), r.right - r.left - U(36), r.bottom - r.top - U(80), g_fBody, g_P.muted, DT_LEFT | DT_TOP | DT_WORDBREAK);
-        if (g_focusKey == key) FocusRing(r, U(16));
+        if (g_focusKey == key) FocusRing(r, U(10));
         Lab* pl = &l;
         AddHit(r, key, HK_ROW, [pl]() { bool v = !*pl->flag; *pl->flag = v; if (v && pl->enable) pl->enable(); Changed(); });
         A11y(key, std::wstring(l.title), UIA_CheckBoxControlTypeId, *l.flag ? 1 : 0, std::wstring(l.desc));
@@ -663,7 +663,7 @@ static void DrawLabsPage(int x0, int x1, int top, int bottom) {
 // the mark: five bars shaped like a spoken phrase, on an accent tile
 static void DrawLogoMark(int x, int y, int size, bool shadow) {
     float k = size / 40.0f;
-    int rad = (int)lroundf(12 * k);
+    int rad = (int)lroundf(9 * k);
     if (shadow) RRShadow(UB, UW, UH, x, y, x + size, y + size, rad, Col(g_P.shadow), g_P.dark ? 0.35f : 0.20f, (int)lroundf(8 * k), (int)lroundf(2 * k));
     RRFill(UB, UW, UH, x, y, x + size, y + size, rad, Col(g_P.accent));
     static const float hh[5] = {5.0f, 9.0f, 13.0f, 9.0f, 5.0f};
@@ -678,7 +678,7 @@ static void DrawLogoMark(int x, int y, int size, bool shadow) {
 static void DrawWelcome(int x0, int x1, int top, int bottom) {
     (void)bottom;
     int cx = (x0 + x1) / 2, y = top + U(8);
-    DrawLogoMark(cx - U(44), y + U(8), U(88), true);
+    DrawLogoMark(cx - U(36), y + U(14), U(72), true);
     y += U(130);
     Tx(L"lily is ready", cx - U(300), y, U(600), U(46), g_fHero, g_P.textHi, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     y += U(58);
@@ -706,7 +706,7 @@ static void DrawWelcome(int x0, int x1, int top, int bottom) {
     y += U(56);
     int w1 = ButtonW(L"Try the bar", IC_PLAY), w2 = ButtonW(L"Start using lily", -1) + U(16);
     int bx = cx - (w1 + w2 + U(12)) / 2;
-    DrawButton(RC(bx, y, bx + w1, y + U(42)), L"Try the bar", 0, 7301, []() { PreviewBar(); }, IC_PLAY);
-    DrawButton(RC(bx + w1 + U(12), y, bx + w1 + U(12) + w2, y + U(42)), L"Start using lily", 1, 7302,
+    DrawButton(RC(bx, y, bx + w1, y + U(36)), L"Try the bar", 0, 7301, []() { PreviewBar(); }, IC_PLAY);
+    DrawButton(RC(bx + w1 + U(12), y, bx + w1 + U(12) + w2, y + U(36)), L"Start using lily", 1, 7302,
                []() { g_cfg.onboarded = true; Changed(); SwitchPage(PG_GENERAL); });
 }

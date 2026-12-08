@@ -143,19 +143,21 @@ static HFONT MakeFont(int px, int weight, const wchar_t* face) {
     return CreateFontW(-(int)lroundf(px * g_ui), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
 }
-// type scale in logical pixels: 13 caption, 15 body, 16 row title, 24 brand, 28 page title, 34 hero
+// everything is drawn at this fraction of the size the display scale alone would give, which is what makes the window
+// calm instead of chunky. type scale in logical pixels before that: 14 caption, 15 body, 16 row title, 22 brand, 26 page title, 32 hero
+static const float kDensity = 0.85f;
 static void MakeFonts() {
     for (HFONT* f : {&g_fTitle, &g_fBrand, &g_fRow, &g_fBody, &g_fCap, &g_fCapB, &g_fHero})
         if (*f) { DeleteObject(*f); *f = nullptr; }
     const wchar_t* text = FontExists(L"Segoe UI Variable Text") ? L"Segoe UI Variable Text" : L"Segoe UI";
     const wchar_t* disp = FontExists(L"Segoe UI Variable Display") ? L"Segoe UI Variable Display" : L"Segoe UI";
-    g_fTitle = MakeFont(28, FW_SEMIBOLD, disp);
-    g_fBrand = MakeFont(24, FW_SEMIBOLD, disp);
-    g_fHero = MakeFont(34, FW_SEMIBOLD, disp);
+    g_fTitle = MakeFont(26, FW_SEMIBOLD, disp);
+    g_fBrand = MakeFont(22, FW_SEMIBOLD, disp);
+    g_fHero = MakeFont(32, FW_SEMIBOLD, disp);
     g_fRow = MakeFont(16, FW_SEMIBOLD, text);
     g_fBody = MakeFont(15, FW_NORMAL, text);
-    g_fCap = MakeFont(13, FW_NORMAL, text);
-    g_fCapB = MakeFont(13, FW_SEMIBOLD, text);
+    g_fCap = MakeFont(14, FW_NORMAL, text);
+    g_fCapB = MakeFont(14, FW_SEMIBOLD, text);
 }
 
 // ---- anti aliased shapes ---------------------------------------------------------------------

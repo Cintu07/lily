@@ -120,25 +120,24 @@ static void SwitchPage(int page) {
 // ---- the sidebar --------------------------------------------------------------------------------------
 static void DrawSidebar() {
     int SB = U(244);
-    int lx = U(24), ly = U(24), ls = U(40);
+    int lx = U(22), ly = U(22), ls = U(34);
     DrawLogoMark(lx, ly, ls, true);
     Tx(L"lily", lx + ls + U(14), ly - U(3), U(120), U(28), g_fBrand, g_P.textHi, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
     Tx(L"Local dictation", lx + ls + U(14), ly + U(24), U(140), U(18), g_fCap, g_P.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
-    int navTop = U(112), footTop = UH - U(116);
-    int pitch = std::min(U(48), std::max(U(38), (footTop - navTop - U(8)) / kNavPages)), itemH = pitch - U(4);
+    int navTop = U(86), footTop = UH - U(116);
+    int pitch = std::min(U(40), std::max(U(34), (footTop - navTop - U(8)) / kNavPages)), itemH = pitch - U(4);
     for (int i = 0; i < kNavPages; i++) {
         int y = navTop + i * pitch;
         RECT r = RC(U(14), y, SB - U(14), y + itemH);
         int key = 100 + i;
         bool act = g_uiPage == i, hot = Hot(key);
         if (act) {
-            RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(12), Col(g_P.navActive));
-            RRFill(UB, UW, UH, r.left + U(2), y + itemH / 2 - U(10), r.left + U(5), y + itemH / 2 + U(10), U(2), Col(g_P.accent));
-        } else if (hot) RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(12), Col(g_P.hover));
+            RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(8), Col(g_P.navActive));
+        } else if (hot) RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(8), Col(g_P.hover));
         DrawIcon(UB, UW, UH, kNavIcon[i], (float)r.left + Uf(26), (float)y + itemH / 2.0f, Uf(20), Col(act ? g_P.accent : (hot ? g_P.textHi : g_P.muted)));
         Tx(kNavLabel[i], r.left + U(50), y, U(130), itemH, g_fRow, act || hot ? g_P.textHi : g_P.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
         if (i == PG_MEETINGS && g_meetingRec) BgDisc(UB, UW, UH, (float)r.right - Uf(20), (float)y + itemH / 2.0f, Uf(5), 1.0f, Col(g_P.danger), 1.0f);
-        if (g_focusKey == key) FocusRing(r, U(12));
+        if (g_focusKey == key) FocusRing(r, U(8));
         int pg = i;
         AddHit(r, key, HK_NAV, [pg]() { SwitchPage(pg); });
         A11y(key, kNavLabel[i], UIA_TabItemControlTypeId, act ? 1 : 0);
@@ -148,10 +147,10 @@ static void DrawSidebar() {
     PxSpan(UB, UW, UH, fy, U(24), SB - U(24), Col(g_P.border), 1.0f);
     RECT wn = RC(U(14), fy + U(8), SB - U(14), fy + U(46));
     bool hotWn = Hot(200);
-    if (hotWn) RRFill(UB, UW, UH, wn.left, wn.top, wn.right, wn.bottom, U(12), Col(g_P.hover));
+    if (hotWn) RRFill(UB, UW, UH, wn.left, wn.top, wn.right, wn.bottom, U(8), Col(g_P.hover));
     DrawIcon(UB, UW, UH, IC_BOOK, (float)wn.left + Uf(26), (float)(wn.top + wn.bottom) / 2, Uf(20), Col(hotWn ? g_P.textHi : g_P.muted));
     Tx(L"What’s new", wn.left + U(50), wn.top, U(130), wn.bottom - wn.top, g_fRow, hotWn ? g_P.textHi : g_P.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
-    if (g_focusKey == 200) FocusRing(wn, U(12));
+    if (g_focusKey == 200) FocusRing(wn, U(8));
     AddHit(wn, 200, HK_NAV, []() { OpenUrl(kReleasesUrl); });
     A11y(200, L"What\u2019s new", UIA_HyperlinkControlTypeId);
     std::wstring ver = L"Version " + std::wstring(kVersion);
@@ -159,13 +158,13 @@ static void DrawSidebar() {
     RECT qr = RC(SB - U(14) - U(78), fy + U(50), SB - U(14), fy + U(76));
     bool hq = Hot(201);
     Tx(L"Quit lily", qr.left, qr.top, qr.right - qr.left - U(6), qr.bottom - qr.top, g_fCapB, hq ? g_P.textHi : g_P.muted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, false);
-    if (g_focusKey == 201) FocusRing(qr, U(8));
+    if (g_focusKey == 201) FocusRing(qr, U(6));
     AddHit(qr, 201, HK_NAV, []() { PostMessageW(g_hwnd, WM_COMMAND, IDM_EXIT, 0); });
     A11y(201, L"Quit lily", UIA_ButtonControlTypeId);
     RECT ur = RC(U(18), fy + U(78), SB - U(18), fy + U(102));
     bool hu = Hot(202);
     Tx(L"Check for updates", ur.left + U(8), ur.top, ur.right - ur.left - U(8), ur.bottom - ur.top, g_fCap, hu ? g_P.textHi : g_P.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
-    if (g_focusKey == 202) FocusRing(ur, U(8));
+    if (g_focusKey == 202) FocusRing(ur, U(6));
     AddHit(ur, 202, HK_NAV, []() { OpenUrl(kReleasesUrl); });
     A11y(202, L"Check for updates", UIA_HyperlinkControlTypeId);
 }
@@ -174,7 +173,7 @@ static void DrawSidebar() {
 static void DrawHeader(int x0, int x1) {
     int p = g_uiPage;
     if (p == PG_WELCOME) return;
-    Tx(kTitles[p], x0, U(24), U(360), U(42), g_fTitle, g_P.textHi, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
+    Tx(kTitles[p], x0, U(22), U(360), U(38), g_fTitle, g_P.textHi, DT_LEFT | DT_VCENTER | DT_SINGLELINE, false);
     g_pageTitleA11y = A11yNode{};
     g_pageTitleA11y.key = 7777; g_pageTitleA11y.name = std::wstring(kTitles[p]) + L". " + kSubs[p]; g_pageTitleA11y.role = UIA_TextControlTypeId;
     g_pageTitleA11y.text = true; g_pageTitleA11y.r = RC(x0, U(24), x0 + U(420), U(90));
@@ -182,7 +181,7 @@ static void DrawHeader(int x0, int x1) {
     if (p == PG_HISTORY) {
         std::wstring label = g_cfg.historyDays == 0 ? L"Kept forever" : L"Kept " + Nb(std::to_wstring(g_cfg.historyDays), g_cfg.historyDays == 1 ? L"day" : L"days");
         int w = TextW(g_dc, label, g_fRow) + U(58);
-        RECT br = RC(right - w, U(32), right, U(32) + U(38));
+        RECT br = RC(right - w, U(28), right, U(28) + U(32));
         DrawButton(br, label, 0, 4100, [br]() {
             int cur = g_cfg.historyDays == 0 ? 0 : g_cfg.historyDays <= 1 ? 1 : g_cfg.historyDays <= 7 ? 2 : g_cfg.historyDays <= 30 ? 3 : 4;
             OpenPopup(br, Opts({L"Forever", L"1 day", L"7 days", L"30 days", L"90 days"}), cur, [](int i) {
@@ -203,22 +202,22 @@ static void DrawHeader(int x0, int x1) {
         if (showStart) {
             std::wstring act = g_meetingRec ? L"Stop recording" : L"Start recording";
             int w = ButtonW(act, IC_MIC) + U(4);
-            RECT br = RC(right - w, U(30), right, U(30) + U(40));
+            RECT br = RC(right - w, U(26), right, U(26) + U(34));
             DrawButton(br, act, g_meetingRec ? 2 : 1, 4200, []() { if (g_meetingRec) StopMeeting(); else StartMeeting(); }, IC_MIC, true);
             segRight = br.left - U(14);
         }
-        subRight = DrawSegments(segRight, U(32), {L"Recordings", L"Settings"}, g_tab[PG_MEETINGS], 4210, [](int i) { g_tab[PG_MEETINGS] = i; g_scroll[PG_MEETINGS] = 0; });
+        subRight = DrawSegments(segRight, U(28), {L"Recordings", L"Settings"}, g_tab[PG_MEETINGS], 4210, [](int i) { g_tab[PG_MEETINGS] = i; g_scroll[PG_MEETINGS] = 0; });
     } else if (p == PG_LABS) {
         int n = 0;
         for (auto& l : g_labs) if (*l.flag) n++;
-        int sx = DrawSegments(right, U(32), {L"Discover", L"Turned on · " + std::to_wstring(n)}, g_tab[PG_LABS], 4220, [](int i) { g_tab[PG_LABS] = i; g_scroll[PG_LABS] = 0; });
-        RECT fr = RC(sx - U(14) - U(230), U(32), sx - U(14), U(32) + U(36));
+        int sx = DrawSegments(right, U(28), {L"Discover", L"Turned on · " + std::to_wstring(n)}, g_tab[PG_LABS], 4220, [](int i) { g_tab[PG_LABS] = i; g_scroll[PG_LABS] = 0; });
+        RECT fr = RC(sx - U(14) - U(230), U(28), sx - U(14), U(28) + U(32));
         DrawField(fr, GetFocus() == EditOf(IDC_ED_LABS));
         DrawIcon(UB, UW, UH, IC_SEARCH, (float)fr.left + Uf(20), (float)(fr.top + fr.bottom) / 2, Uf(16), Col(g_P.muted));
         // the edit lives in the sticky header, so it is placed with the viewport temporarily opened up
         int ot = g_viewTop;
         g_viewTop = 0;
-        PlaceEdit(IDC_ED_LABS, fr.left + U(38), fr.top + U(8), fr.right - fr.left - U(50), U(20));
+        PlaceEdit(IDC_ED_LABS, fr.left + U(36), fr.top + U(6), fr.right - fr.left - U(48), U(20));
         g_viewTop = ot;
         subRight = fr.left;
     }
@@ -269,7 +268,7 @@ static void PaintWindow(int w, int h) {
     g_text.clear();
     g_clipL = 0; g_clipR = 1 << 20; g_clipT = 0; g_clipB = 1 << 20;
     int SB = U(244), x0 = SB + U(36), x1 = w - U(36);
-    g_viewTop = U(104);
+    g_viewTop = U(96);
     g_viewBot = h - U(16);
     if (g_tryDirty && g_uiPage == PG_OUTPUT) { g_tryResult = ApplyPipeline(g_tryText, false); g_tryDirty = false; }
     g_txNoClip = true;
@@ -364,7 +363,7 @@ static UINT WindowDpi(HWND h) {
     return f ? f(h) : 96;
 }
 static void ApplyDpi(UINT dpi) {
-    g_ui = std::max(1.0f, dpi / 96.0f);
+    g_ui = std::max(1.0f, dpi / 96.0f) * kDensity;
     MakeFonts();
     RefreshEditLook();
     g_bgW = 0;
@@ -563,7 +562,8 @@ static LRESULT CALLBACK MainUiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ACTIVATE:
         // a rebind swallows every key system wide, so it must end the moment this window is left
-        if (LOWORD(wp) == WA_INACTIVE) { ClosePopup(); if (g_capTarget) EndCapture(); }
+        // the offscreen window that tests and renders use never has the focus to lose, so whatever else is on the machine must not close its dropdowns
+        if (LOWORD(wp) == WA_INACTIVE && !g_offscreenUi) { ClosePopup(); if (g_capTarget) EndCapture(); }
         return 0;
     case WM_APP + 30: { std::wstring f = PickFile(); if (!f.empty()) TranscribeFileAsync(f); return 0; }
     case WM_APP + 31: {
@@ -735,11 +735,11 @@ static void ShowMainWindow() {
     }
     if (!g_cfg.onboarded && !g_offscreenUi && g_uiPage == PG_GENERAL) g_uiPage = PG_WELCOME;
     UINT dpi = SystemDpi();
-    g_ui = std::max(1.0f, dpi / 96.0f);
+    g_ui = std::max(1.0f, dpi / 96.0f) * kDensity;
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    LONG cw = std::min((LONG)lroundf(1060 * g_ui), (LONG)(work.right - work.left) - (LONG)U(48));
-    LONG ch = std::min((LONG)lroundf(700 * g_ui), (LONG)(work.bottom - work.top) - (LONG)U(96));
+    LONG cw = std::min((LONG)lroundf(1120 * g_ui), (LONG)(work.right - work.left) - (LONG)U(48));
+    LONG ch = std::min((LONG)lroundf(740 * g_ui), (LONG)(work.bottom - work.top) - (LONG)U(96));
     RECT wr{0, 0, std::max(cw, (LONG)U(820)), std::max(ch, (LONG)U(520))};
     AdjustWindowRectEx(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
     g_mainWnd = CreateWindowExW(0, L"LilySettingsWindow", L"lily", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,

@@ -197,21 +197,21 @@ static void InitPalette(const std::string& theme) {
             dark = (v == 0);
     }
     if (dark) {
-        g_P = {RGB(13, 13, 16), RGB(18, 18, 22), RGB(26, 26, 32), RGB(21, 21, 26), RGB(42, 42, 52), RGB(66, 66, 80),
-               RGB(34, 34, 42), RGB(44, 44, 54), RGB(54, 54, 66), RGB(38, 38, 54), RGB(30, 30, 38), RGB(70, 70, 84),
-               RGB(224, 224, 234), RGB(245, 245, 250), RGB(148, 148, 166), RGB(102, 102, 120), RGB(255, 255, 255),
-               RGB(108, 110, 244), RGB(88, 90, 224), RGB(138, 140, 250), RGB(255, 255, 255),
-               RGB(24, 54, 40), RGB(120, 214, 150), RGB(64, 48, 20), RGB(36, 36, 70), true};
-        g_P.divider = RGB(36, 36, 44); g_P.danger = RGB(248, 113, 113); g_P.dangerBg = RGB(66, 28, 30);
-        g_P.gold = RGB(251, 191, 36); g_P.wisteria = RGB(244, 114, 182); g_P.shadow = RGB(0, 0, 0); g_P.chip = RGB(40, 40, 50);
+        g_P = {RGB(22, 22, 22), RGB(25, 25, 25), RGB(32, 32, 32), RGB(28, 28, 28), RGB(50, 50, 49), RGB(74, 74, 72),
+               RGB(40, 40, 40), RGB(50, 50, 50), RGB(60, 60, 60), RGB(46, 46, 46), RGB(38, 38, 38), RGB(80, 80, 78),
+               RGB(214, 214, 212), RGB(240, 240, 238), RGB(138, 138, 134), RGB(98, 98, 95), RGB(255, 255, 255),
+               RGB(104, 115, 222), RGB(88, 99, 204), RGB(128, 139, 238), RGB(255, 255, 255),
+               RGB(24, 54, 40), RGB(120, 214, 150), RGB(64, 48, 20), RGB(36, 38, 64), true};
+        g_P.divider = RGB(42, 42, 41); g_P.danger = RGB(240, 110, 100); g_P.dangerBg = RGB(66, 28, 30);
+        g_P.gold = RGB(251, 191, 36); g_P.wisteria = RGB(244, 114, 182); g_P.shadow = RGB(0, 0, 0); g_P.chip = RGB(42, 42, 42);
     } else {
-        g_P = {RGB(240, 240, 244), RGB(249, 249, 251), RGB(255, 255, 255), RGB(255, 255, 255), RGB(226, 226, 233), RGB(204, 204, 216),
-               RGB(255, 255, 255), RGB(244, 244, 248), RGB(234, 234, 240), RGB(228, 228, 240), RGB(236, 236, 242), RGB(206, 206, 218),
-               RGB(52, 52, 64), RGB(20, 20, 30), RGB(106, 106, 122), RGB(152, 152, 166), RGB(255, 255, 255),
-               RGB(79, 70, 229), RGB(67, 56, 202), RGB(99, 91, 240), RGB(255, 255, 255),
-               RGB(220, 242, 228), RGB(28, 118, 68), RGB(255, 240, 212), RGB(226, 225, 252), false};
-        g_P.divider = RGB(236, 236, 241); g_P.danger = RGB(204, 48, 48); g_P.dangerBg = RGB(254, 228, 228);
-        g_P.gold = RGB(176, 108, 10); g_P.wisteria = RGB(190, 38, 120); g_P.shadow = RGB(140, 140, 170); g_P.chip = RGB(238, 238, 244);
+        g_P = {RGB(247, 247, 245), RGB(255, 255, 255), RGB(255, 255, 255), RGB(255, 255, 255), RGB(232, 231, 228), RGB(212, 210, 206),
+               RGB(255, 255, 255), RGB(247, 246, 244), RGB(238, 237, 234), RGB(237, 236, 233), RGB(242, 241, 239), RGB(210, 208, 204),
+               RGB(55, 53, 47), RGB(25, 24, 22), RGB(120, 117, 111), RGB(165, 161, 155), RGB(255, 255, 255),
+               RGB(94, 106, 210), RGB(78, 90, 190), RGB(110, 121, 224), RGB(255, 255, 255),
+               RGB(222, 242, 228), RGB(28, 118, 68), RGB(255, 240, 212), RGB(232, 234, 250), false};
+        g_P.divider = RGB(240, 239, 236); g_P.danger = RGB(200, 50, 40); g_P.dangerBg = RGB(253, 232, 228);
+        g_P.gold = RGB(176, 108, 10); g_P.wisteria = RGB(190, 38, 120); g_P.shadow = RGB(60, 55, 45); g_P.chip = RGB(243, 242, 240);
     }
 }
 
@@ -887,12 +887,12 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
     double elapsed = (double)(now - g_stateStart);
     float t = (float)(now * 0.001);
 
-    F3 base = dk ? F3{22, 22, 28} : F3{255, 255, 255};
-    F3 border = dk ? F3{62, 62, 78} : F3{220, 220, 232};
-    F3 badge = dk ? F3{38, 38, 68} : F3{236, 236, 252};
+    F3 base = dk ? F3{32, 32, 32} : F3{255, 255, 255};
+    F3 border = dk ? F3{66, 66, 64} : F3{226, 225, 222};
+    F3 badge = dk ? F3{40, 42, 70} : F3{234, 236, 250};
     F3 rib[3];
-    if (dk) { rib[0] = {129, 132, 252}; rib[1] = {164, 167, 254}; rib[2] = {204, 206, 255}; }
-    else    { rib[0] = {79, 70, 229};   rib[1] = {129, 122, 244}; rib[2] = {184, 180, 250}; }
+    if (dk) { rib[0] = {130, 140, 240}; rib[1] = {165, 172, 248}; rib[2] = {205, 209, 252}; }
+    else    { rib[0] = {94, 106, 210};  rib[1] = {140, 150, 232}; rib[2] = {190, 196, 244}; }
     F3 mark = rib[0];
     if (meeting) {
         if (dk) { rib[0] = {244, 114, 182}; rib[1] = {248, 152, 202}; rib[2] = {252, 196, 226}; badge = {70, 32, 58}; }
@@ -948,7 +948,7 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
             float cov = Clamp01(0.5f - sd * S);
             F3 col = base;
             float shade = 1.0f - ly / H;
-            Blend(col, dk ? F3{40, 40, 50} : F3{240, 240, 248}, (dk ? shade : 1.0f - shade) * 0.5f);
+            Blend(col, dk ? F3{44, 44, 44} : F3{244, 243, 241}, (dk ? shade : 1.0f - shade) * 0.5f);
             Blend(col, border, Clamp01((sd * S + 1.7f) / 1.7f));
 
             float ef = Clamp01((lx - (x0 - 8.0f)) / 12.0f) * Clamp01(((x1 + 8.0f) - lx) / 12.0f);

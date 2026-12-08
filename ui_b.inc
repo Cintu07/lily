@@ -106,22 +106,22 @@ static void FocusRing(const RECT& r, int radius) {
     RRRing(UB, UW, UH, r.left - U(3), r.top - U(3), r.right + U(3), r.bottom + U(3), radius + U(3), std::max(2.0f, Uf(2)), Col(g_P.accent));
 }
 static void DrawField(const RECT& r, bool focused) {
-    RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(10), Col(g_P.field));
-    RRRing(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(10), focused ? std::max(2.0f, Uf(2)) : 1.0f, Col(focused ? g_P.accent : g_P.border2));
+    RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(7), Col(g_P.field));
+    RRRing(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(7), focused ? std::max(2.0f, Uf(2)) : 1.0f, Col(focused ? g_P.accent : g_P.border2));
 }
 static void DrawToggle(int x1, int cy, float t, bool hot, int key) {
-    int w = U(44), h = U(24), x0 = x1 - w, y0 = cy - h / 2;
+    int w = U(38), h = U(22), x0 = x1 - w, y0 = cy - h / 2;
     Rgb off = Col(g_P.trackOff), on = Col(g_P.accent);
     Rgb track = LerpRgb(off, on, t);
     if (hot) track = LerpRgb(track, Col(g_P.dark ? RGB(255, 255, 255) : RGB(255, 255, 255)), 0.10f);
     RRFill(UB, UW, UH, x0, y0, x1, y0 + h, h / 2, track);
-    float kr = Uf(9.0f), kx = x0 + Uf(12.0f) + t * (w - Uf(24.0f));
-    BgDisc(UB, UW, UH, kx, (float)cy + Uf(1), kr + 0.5f, 2.0f, Col(g_P.shadow), g_P.dark ? 0.35f : 0.28f);
+    float kr = Uf(8.0f), kx = x0 + Uf(11.0f) + t * (w - Uf(22.0f));
+    BgDisc(UB, UW, UH, kx, (float)cy + Uf(1), kr + 0.5f, 2.0f, Col(g_P.shadow), g_P.dark ? 0.30f : 0.18f);
     BgDisc(UB, UW, UH, kx, (float)cy, kr, 1.0f, Col(g_P.knob), 1.0f);
     (void)key;
 }
 // a rounded button. variant 0 secondary, 1 primary, 2 danger, 3 quiet
-static int ButtonW(const std::wstring& label, int icon) { return TextW(g_dc, label, g_fRow) + U(28) + (icon >= 0 ? U(24) : 0); }
+static int ButtonW(const std::wstring& label, int icon) { return TextW(g_dc, label, g_fRow) + U(24) + (icon >= 0 ? U(22) : 0); }
 static void DrawButton(const RECT& r, const std::wstring& label, int variant, int key, std::function<void()> act, int icon = -1, bool sticky = false) {
     bool hot = Hot(key), press = Pressed(key);
     Rgb fill, ring, ink;
@@ -143,22 +143,22 @@ static void DrawButton(const RECT& r, const std::wstring& label, int variant, in
     if (variant == 3) { if (hot || press) RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(10), fill); }
     else {
         RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(10), fill);
-        RRRing(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(10), 1.0f, ring);
+        RRRing(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(7), 1.0f, ring);
     }
     int cy = (r.top + r.bottom) / 2, tw = TextW(g_dc, label, g_fRow), iw = icon >= 0 ? U(24) : 0;
     int tx = (r.left + r.right) / 2 - (tw + iw) / 2;
     if (icon >= 0) DrawIcon(UB, UW, UH, icon, (float)tx + Uf(9), (float)cy, Uf(18), ink);
     Tx(label, tx + iw, r.top, tw + U(4), r.bottom - r.top, g_fRow, RGB(ink.r, ink.g, ink.b), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    if (g_focusKey == key) FocusRing(r, U(10));
+    if (g_focusKey == key) FocusRing(r, U(7));
     AddHit(r, key, sticky ? HK_LINK : HK_BTN, std::move(act));
     A11y(key, label, UIA_ButtonControlTypeId);
 }
 static int KeycapW(const std::wstring& s) { return TextW(g_dc, s, g_fCapB) + U(20); }
 static void DrawKeycap(int x1, int cy, const std::wstring& s, bool active) {
-    int w = KeycapW(s), h = U(28), x0 = x1 - w, y0 = cy - h / 2;
-    RRFill(UB, UW, UH, x0, y0, x1, y0 + h + U(2), U(8), Col(g_P.border2));      // the lower edge reads as the key's thickness
-    RRFill(UB, UW, UH, x0, y0, x1, y0 + h, U(8), Col(active ? g_P.navActive : g_P.card));
-    RRRing(UB, UW, UH, x0, y0, x1, y0 + h, U(8), active ? std::max(2.0f, Uf(2)) : 1.0f, Col(active ? g_P.accent : g_P.border2));
+    int w = KeycapW(s), h = U(24), x0 = x1 - w, y0 = cy - h / 2;
+    RRFill(UB, UW, UH, x0, y0, x1, y0 + h + U(2), U(6), Col(g_P.border2));      // the lower edge reads as the key's thickness
+    RRFill(UB, UW, UH, x0, y0, x1, y0 + h, U(6), Col(active ? g_P.navActive : g_P.card));
+    RRRing(UB, UW, UH, x0, y0, x1, y0 + h, U(6), active ? std::max(2.0f, Uf(2)) : 1.0f, Col(active ? g_P.accent : g_P.border2));
     Tx(s, x0, y0, w, h, g_fCapB, g_P.textHi, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 static void DrawChevron(int xr, int cy, bool hot) {
@@ -169,24 +169,24 @@ static void DrawStatusDot(int cx, int cy, bool ok) {
 }
 // a segmented control, the selected segment is raised
 static int DrawSegments(int x1, int y, const std::vector<std::wstring>& labels, int sel, int keyBase, std::function<void(int)> pick) {
-    int h = U(36), pad = U(4);
+    int h = U(30), pad = U(3);
     std::vector<int> ws;
     int total = pad * 2;
-    for (auto& l : labels) { ws.push_back(TextW(g_dc, l, g_fRow) + U(28)); total += ws.back(); }
+    for (auto& l : labels) { ws.push_back(TextW(g_dc, l, g_fRow) + U(24)); total += ws.back(); }
     int x0 = x1 - total;
-    RRFill(UB, UW, UH, x0, y, x1, y + h, U(12), Col(g_P.btn));
-    RRRing(UB, UW, UH, x0, y, x1, y + h, U(12), 1.0f, Col(g_P.border));
+    RRFill(UB, UW, UH, x0, y, x1, y + h, U(8), Col(g_P.btn));
+    RRRing(UB, UW, UH, x0, y, x1, y + h, U(8), 1.0f, Col(g_P.border));
     int x = x0 + pad;
     for (size_t i = 0; i < labels.size(); i++) {
         RECT r = RC(x, y + pad, x + ws[i], y + h - pad);
         bool on = (int)i == sel, hot = Hot(keyBase + (int)i);
         if (on) {
-            RRFill(UB, UW, UH, r.left, r.top + U(1), r.right, r.bottom + U(1), U(9), Col(g_P.shadow), g_P.dark ? 0.35f : 0.22f);
-            RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(9), Col(g_P.card));
-            RRRing(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(9), 1.0f, Col(g_P.border2));
-        } else if (hot) RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(9), Col(g_P.hover));
+            RRFill(UB, UW, UH, r.left, r.top + U(1), r.right, r.bottom + U(1), U(6), Col(g_P.shadow), g_P.dark ? 0.35f : 0.22f);
+            RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(6), Col(g_P.card));
+            RRRing(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(6), 1.0f, Col(g_P.border2));
+        } else if (hot) RRFill(UB, UW, UH, r.left, r.top, r.right, r.bottom, U(6), Col(g_P.hover));
         Tx(labels[i], r.left, r.top, r.right - r.left, r.bottom - r.top, g_fRow, on ? g_P.textHi : g_P.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if (g_focusKey == keyBase + (int)i) FocusRing(r, U(9));
+        if (g_focusKey == keyBase + (int)i) FocusRing(r, U(6));
         int idx = (int)i;
         AddHit(RC(r.left, y, r.right, y + h), keyBase + idx, HK_TAB, [pick, idx]() { pick(idx); });
         A11y(keyBase + idx, labels[i], UIA_TabItemControlTypeId, on ? 1 : 0);
@@ -195,9 +195,9 @@ static int DrawSegments(int x1, int y, const std::vector<std::wstring>& labels, 
     return x0;
 }
 static void DrawCard(int x0, int y0, int x1, int y1) {
-    RRShadow(UB, UW, UH, x0, y0, x1, y1, U(16), Col(g_P.shadow), g_P.dark ? 0.30f : 0.20f, U(12), U(3));
-    RRFill(UB, UW, UH, x0, y0, x1, y1, U(16), Col(g_P.card));
-    RRRing(UB, UW, UH, x0, y0, x1, y1, U(16), 1.0f, Col(g_P.border));
+    RRShadow(UB, UW, UH, x0, y0, x1, y1, U(10), Col(g_P.shadow), g_P.dark ? 0.0f : 0.07f, U(8), U(1));
+    RRFill(UB, UW, UH, x0, y0, x1, y1, U(10), Col(g_P.card));
+    RRRing(UB, UW, UH, x0, y0, x1, y1, U(10), 1.0f, Col(g_P.border));
 }
 
 // ---- rows ---------------------------------------------------------------------------------------------------------
@@ -349,10 +349,10 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
             if (!firstBlock) y += U(10);
             RECT hr = RC(x0, y, x0 + U(170), y + U(34));
             bool hot = Hot(5000 + keyIdx), open = *r.collapsed;
-            if (hot) RRFill(UB, UW, UH, hr.left, hr.top, hr.right, hr.bottom, U(10), Col(g_P.hover));
+            if (hot) RRFill(UB, UW, UH, hr.left, hr.top, hr.right, hr.bottom, U(7), Col(g_P.hover));
             DrawIcon(UB, UW, UH, open ? IC_CHEV_DOWN : IC_CHEV_RIGHT, (float)hr.left + Uf(16), (float)(hr.top + hr.bottom) / 2, Uf(16), Col(g_P.muted));
             Tx(r.title, hr.left + U(32), hr.top, U(130), hr.bottom - hr.top, g_fCapB, hot ? g_P.textHi : g_P.muted);
-            if (g_focusKey == 5000 + keyIdx) FocusRing(hr, U(10));
+            if (g_focusKey == 5000 + keyIdx) FocusRing(hr, U(7));
             bool* col = r.collapsed;
             AddHit(hr, 5000 + keyIdx, HK_ADV, [col]() { *col = !*col; });
             A11y(5000 + keyIdx, std::wstring(r.title) + (open ? L", expanded" : L", collapsed"), UIA_ButtonControlTypeId);
@@ -372,7 +372,7 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
         while (j < g_rows.size() && IsRowCard(g_rows[j].kind)) {
             Row& q = g_rows[j];
             int rightW = 0;
-            if (q.kind == RK_TOGGLE) rightW = U(44);
+            if (q.kind == RK_TOGGLE) rightW = U(38);
             else if (q.kind == RK_CHOICE) {
                 int cur = q.getI ? q.getI() : 0;
                 std::wstring v = cur >= 0 && cur < (int)q.opts.size() ? q.opts[cur] : L"";
@@ -391,7 +391,7 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
                 int avail = cardW - textLeft - U(20) - rightW - U(20);
                 if (q.icon == IC_NONE) avail += U(36);
                 int sh = q.sub.empty() ? 0 : TextH(g_dc, q.sub, g_fBody, std::max(U(120), avail));
-                h = q.sub.empty() ? U(52) : std::max(U(64), U(14) * 2 + U(22) + U(2) + sh);
+                h = q.sub.empty() ? U(46) : std::max(U(56), U(11) * 2 + U(22) + U(2) + sh);
             }
             heights.push_back(h);
             total += h;
@@ -413,7 +413,7 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
                 bool interactive = q.kind == RK_TOGGLE || q.kind == RK_CHOICE || q.kind == RK_KEYCAP;
                 bool hot = Hot(key) && !q.disabled;
                 if (hot && interactive)
-                    RRFill(UB, UW, UH, x0 + U(6), ry + U(4), x1 - U(6), ry + rh - U(4), U(12), Col(g_P.hover));
+                    RRFill(UB, UW, UH, x0 + U(6), ry + U(4), x1 - U(6), ry + rh - U(4), U(8), Col(g_P.hover));
                 // separator between rows, inset to the text
                 if (k + 1 < j) PxSpan(UB, UW, UH, ry + rh - 1, x0 + U(20), x1 - U(20), Col(g_P.divider), 1.0f);
                 if (q.kind == RK_INFO) {
@@ -444,7 +444,7 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
                         a += (tgt - a) * 0.4f;
                         if (fabsf(a - tgt) < 0.02f || g_reduceMotion) a = tgt;
                         DrawToggle(rx, midY, a, hot, key);
-                        rightEdge = rx - U(44);
+                        rightEdge = rx - U(38);
                     } else if (q.kind == RK_CHOICE) {
                         int cur = q.getI ? q.getI() : 0;
                         std::wstring v = cur >= 0 && cur < (int)q.opts.size() ? q.opts[cur] : L"";
@@ -470,17 +470,17 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
                         int bx = rx;
                         for (size_t b = q.btns.size(); b-- > 0;) {
                             int bw = ButtonW(q.btns[b].label, q.btns[b].icon);
-                            RECT br = RC(bx - bw, midY - U(18), bx, midY + U(18));
+                            RECT br = RC(bx - bw, midY - U(15), bx, midY + U(15));
                             DrawButton(br, q.btns[b].label, q.btns[b].variant, key + 1 + (int)b, q.btns[b].fn, q.btns[b].icon);
                             bx -= bw + U(8);
                         }
                         rightEdge = bx;
                     } else if (q.kind == RK_EDIT) {
-                        int ew = U(300), eh = U(36);
+                        int ew = U(300), eh = U(32);
                         RECT fr = RC(rx - ew, midY - eh / 2, rx, midY + eh / 2);
                         HWND e = EditOf(q.editId);
                         DrawField(fr, e && GetFocus() == e);
-                        PlaceEdit(q.editId, fr.left + U(12), fr.top + U(8), ew - U(24), eh - U(16));
+                        PlaceEdit(q.editId, fr.left + U(12), fr.top + U(6), ew - U(24), eh - U(12));
                         rightEdge = fr.left;
                     }
                     // title and help text
@@ -494,7 +494,7 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
                         Tx(q.title, textLeft, ty, tw, U(22), g_fRow, q.disabled ? g_P.faint : g_P.textHi);
                         Tx(q.sub, textLeft, ty + U(24), tw, sh, g_fBody, g_P.muted, DT_LEFT | DT_TOP | DT_WORDBREAK);
                     }
-                    if (interactive && g_focusKey == key) FocusRing(RC(x0 + U(6), ry + U(4), x1 - U(6), ry + rh - U(4)), U(12));
+                    if (interactive && g_focusKey == key) FocusRing(RC(x0 + U(6), ry + U(4), x1 - U(6), ry + rh - U(4)), U(8));
                     if (!q.disabled) {
                         if (q.kind == RK_TOGGLE) {
                             auto gB = q.getB;
@@ -538,7 +538,7 @@ static int LayoutRows(int x0, int x1, int top, bool advOpen) {
 // the dropdown, drawn last so it sits over everything
 static void DrawPopup() {
     if (!g_pop.open) return;
-    int itemH = U(38), pad = U(6);
+    int itemH = U(32), pad = U(5);
     int vis = std::min((int)g_pop.items.size(), 9);
     int widest = 0;
     for (auto& s : g_pop.items) widest = std::max(widest, TextW(g_dc, s, g_fRow));
@@ -558,7 +558,7 @@ static void DrawPopup() {
         int key = 9100 + idx;
         bool hot = g_pop.hot == idx || Hot(key);
         bool sel = idx == g_pop.sel;
-        if (hot) RRFill(UB, UW, UH, ir.left, ir.top, ir.right, ir.bottom, U(10), Col(g_P.hover));
+        if (hot) RRFill(UB, UW, UH, ir.left, ir.top, ir.right, ir.bottom, U(7), Col(g_P.hover));
         if (sel) DrawIcon(UB, UW, UH, IC_CHECK, (float)ir.right - Uf(22), (float)(ir.top + ir.bottom) / 2, Uf(16), Col(g_P.accent));
         Tx(g_pop.items[idx], ir.left + U(12), ir.top, ir.right - ir.left - U(48), ir.bottom - ir.top, g_fRow, sel ? g_P.textHi : g_P.text,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, false);
@@ -580,15 +580,15 @@ static void DrawToast() {
     int tw = TextW(g_dc, g_toast.msg, g_fRow), aw = g_toast.label.empty() ? 0 : TextW(g_dc, g_toast.label, g_fRow) + U(28);
     int w = std::min(UW - U(300), tw + aw + U(56)), h = U(48);
     int x0 = U(244) + U(36), y0 = UH - U(28) - h; // bottom left of the page, clear of the buttons on the right
-    RRShadow(UB, UW, UH, x0, y0, x0 + w, y0 + h, U(14), Col(g_P.shadow), g_P.dark ? 0.45f : 0.30f, U(14), U(4));
-    RRFill(UB, UW, UH, x0, y0, x0 + w, y0 + h, U(14), Col(g_P.dark ? RGB(244, 228, 236) : RGB(66, 30, 52)));
-    COLORREF ink = g_P.dark ? RGB(40, 20, 34) : RGB(255, 244, 249);
+    RRShadow(UB, UW, UH, x0, y0, x0 + w, y0 + h, U(10), Col(g_P.shadow), g_P.dark ? 0.45f : 0.22f, U(14), U(4));
+    RRFill(UB, UW, UH, x0, y0, x0 + w, y0 + h, U(10), Col(g_P.dark ? RGB(236, 236, 234) : RGB(37, 36, 33)));
+    COLORREF ink = g_P.dark ? RGB(32, 32, 32) : RGB(250, 250, 248);
     Tx(g_toast.msg, x0 + U(20), y0, w - aw - U(40), h, g_fRow, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, false);
     if (!g_toast.label.empty()) {
         RECT ar = RC(x0 + w - aw - U(6), y0 + U(7), x0 + w - U(6), y0 + h - U(7));
         bool hot = Hot(9500);
-        if (hot) RRFill(UB, UW, UH, ar.left, ar.top, ar.right, ar.bottom, U(9), Col(g_P.dark ? RGB(232, 206, 220) : RGB(96, 52, 78)));
-        Tx(g_toast.label, ar.left, ar.top, ar.right - ar.left, ar.bottom - ar.top, g_fRow, g_P.dark ? RGB(150, 50, 100) : RGB(255, 190, 214),
+        if (hot) RRFill(UB, UW, UH, ar.left, ar.top, ar.right, ar.bottom, U(6), Col(g_P.dark ? RGB(214, 214, 211) : RGB(64, 62, 58)));
+        Tx(g_toast.label, ar.left, ar.top, ar.right - ar.left, ar.bottom - ar.top, g_fRow, g_P.dark ? RGB(70, 80, 190) : RGB(170, 180, 250),
            DT_CENTER | DT_VCENTER | DT_SINGLELINE, false);
         auto act = g_toast.action;
         AddHit(ar, 9500, HK_LINK, [act]() { g_toast.live = false; g_toast.expire = nullptr; if (act) act(); });

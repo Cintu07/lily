@@ -13,7 +13,13 @@ function Check($name, $ok) { if ($ok) { Write-Host "pass  $name" } else { Write-
 function Find($win, $name, $type = $null) {
     $c = New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name)
     if ($type) { $c = New-Object Windows.Automation.AndCondition($c, (New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type))) }
-    return $win.FindFirst('Descendants', $c)
+    # the window repaints on its own schedule, so look again for a couple of seconds before giving up
+    for ($i = 0; $i -lt 14; $i++) {
+        $r = $win.FindFirst('Descendants', $c)
+        if ($r) { return $r }
+        Start-Sleep -Milliseconds 150
+    }
+    return $null
 }
 try {
     Start-Sleep -Seconds 3
@@ -74,9 +80,17 @@ try {
     $hist = Find $win 'History' ([Windows.Automation.ControlType]::TabItem)
     $hist.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
     Start-Sleep -Milliseconds 800
-    $items = $win.FindAll('Descendants', (New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [Windows.Automation.ControlType]::ListItem)))
+    $items = @()
+    for ($i = 0; $i -lt 20 -and @($items | Where-Object { $_.Current.Name -like '*second one*chrome*' }).Count -eq 0; $i++) {
+        $items = $win.FindAll('Descendants', (New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [Windows.Automation.ControlType]::ListItem)))
+        if (@($items | Where-Object { $_.Current.Name -like '*second one*chrome*' }).Count -eq 0) { Start-Sleep -Milliseconds 150 }
+    }
+    if (@($items).Count -lt 2) {
+        Write-Host '--- history page did not list its entries, the tree holds:'
+        foreach ($e in $win.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)) { Write-Host ('    [{0}] {1}' -f $e.Current.ControlType.ProgrammaticName, $e.Current.Name) }
+    }
     Check 'the search box is named' ($null -ne (Find $win 'Search history' ([Windows.Automation.ControlType]::Edit)))
-    Check 'history entries are list items' ($items.Count -ge 2)
+    Check 'history entries are list items' (@($items).Count -ge 2)
     Check 'a list item reads its text, app and age' (($items | Where-Object { $_.Current.Name -like '*second one*chrome*' }).Count -eq 1)
     if ($failed) { Write-Host "`nuia test: $failed failed"; exit 1 }
     Write-Host "`nuia test: all passed"

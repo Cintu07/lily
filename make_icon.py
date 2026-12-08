@@ -42,7 +42,7 @@ def sample(x, y, S):
     if not tile_cov(x, y, S):
         return (0.0, 0.0, 0.0, 0.0)
     t = y / S
-    col = (112 + (76 - 112) * t, 114 + (68 - 114) * t, 246 + (222 - 246) * t)  # top to bottom of the indigo
+    col = (110 + (84 - 110) * t, 121 + (96 - 121) * t, 224 + (198 - 224) * t)  # top to bottom of the indigo
     if bar_cov(x, y, S):
         col = (255, 255, 255)
     return (col[0], col[1], col[2], 1.0)
