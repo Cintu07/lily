@@ -176,10 +176,10 @@ static bool         g_hasSavedClip = false;
 static DWORD        g_clipSeqAfterPaste = 0;
 static std::wstring g_lastDictation;
 
-// colour tokens. surfaces are near neutral with a cool lean, every layer one small step from the
-// next, and borders do the separating that shadows would otherwise do. one indigo accent carries the
-// main action and the selection. green means success and nothing else, amber marks work in progress,
-// red marks problems and recordings, and pink marks a meeting. a colour never does two jobs.
+// colour tokens. lily is dark only. surfaces are near black with no colour cast, every layer one small step
+// from the next, and thin borders do the separating. one pink accent, taken from the logo, carries the main
+// action, the selection and every switch that is on. green means success and nothing else, amber marks work
+// in progress, red marks problems and recordings, and violet marks a meeting. a colour never does two jobs.
 struct Pal {
     COLORREF side, page, card, field, border, border2, btn, btnHover, btnPress, navActive, hover, trackOff;
     COLORREF text, textHi, muted, faint, knob, accent, accentPress, accentHi, onAccent, okBg, okFg, warnBg, listenBg;
@@ -187,32 +187,14 @@ struct Pal {
     COLORREF divider, danger, dangerBg, gold, wisteria, shadow, chip;
 };
 static Pal g_P;
-static void InitPalette(const std::string& theme) {
-    bool dark = true;
-    if (theme == "light") dark = false;
-    else if (theme != "dark") {
-        DWORD v = 0, sz = sizeof(v);
-        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                         L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS)
-            dark = (v == 0);
-    }
-    if (dark) {
-        g_P = {RGB(22, 22, 22), RGB(25, 25, 25), RGB(32, 32, 32), RGB(28, 28, 28), RGB(50, 50, 49), RGB(74, 74, 72),
-               RGB(40, 40, 40), RGB(50, 50, 50), RGB(60, 60, 60), RGB(46, 46, 46), RGB(38, 38, 38), RGB(80, 80, 78),
-               RGB(214, 214, 212), RGB(240, 240, 238), RGB(138, 138, 134), RGB(98, 98, 95), RGB(255, 255, 255),
-               RGB(104, 115, 222), RGB(88, 99, 204), RGB(128, 139, 238), RGB(255, 255, 255),
-               RGB(24, 54, 40), RGB(120, 214, 150), RGB(64, 48, 20), RGB(36, 38, 64), true};
-        g_P.divider = RGB(42, 42, 41); g_P.danger = RGB(240, 110, 100); g_P.dangerBg = RGB(66, 28, 30);
-        g_P.gold = RGB(251, 191, 36); g_P.wisteria = RGB(244, 114, 182); g_P.shadow = RGB(0, 0, 0); g_P.chip = RGB(42, 42, 42);
-    } else {
-        g_P = {RGB(247, 247, 245), RGB(255, 255, 255), RGB(255, 255, 255), RGB(255, 255, 255), RGB(232, 231, 228), RGB(212, 210, 206),
-               RGB(255, 255, 255), RGB(247, 246, 244), RGB(238, 237, 234), RGB(237, 236, 233), RGB(242, 241, 239), RGB(210, 208, 204),
-               RGB(55, 53, 47), RGB(25, 24, 22), RGB(120, 117, 111), RGB(165, 161, 155), RGB(255, 255, 255),
-               RGB(94, 106, 210), RGB(78, 90, 190), RGB(110, 121, 224), RGB(255, 255, 255),
-               RGB(222, 242, 228), RGB(28, 118, 68), RGB(255, 240, 212), RGB(232, 234, 250), false};
-        g_P.divider = RGB(240, 239, 236); g_P.danger = RGB(200, 50, 40); g_P.dangerBg = RGB(253, 232, 228);
-        g_P.gold = RGB(176, 108, 10); g_P.wisteria = RGB(190, 38, 120); g_P.shadow = RGB(60, 55, 45); g_P.chip = RGB(243, 242, 240);
-    }
+static void InitPalette(const std::string&) {
+    g_P = {RGB(8, 8, 8), RGB(12, 12, 12), RGB(20, 20, 20), RGB(16, 16, 16), RGB(38, 38, 38), RGB(62, 62, 62),
+           RGB(28, 28, 28), RGB(38, 38, 38), RGB(48, 48, 48), RGB(42, 24, 33), RGB(24, 24, 24), RGB(64, 64, 64),
+           RGB(222, 222, 222), RGB(246, 246, 246), RGB(140, 140, 140), RGB(96, 96, 96), RGB(255, 255, 255),
+           RGB(226, 86, 134), RGB(200, 66, 112), RGB(240, 112, 158), RGB(255, 255, 255),
+           RGB(20, 48, 34), RGB(120, 214, 150), RGB(60, 44, 16), RGB(50, 22, 36), true};
+    g_P.divider = RGB(30, 30, 30); g_P.danger = RGB(240, 110, 100); g_P.dangerBg = RGB(60, 24, 24);
+    g_P.gold = RGB(251, 191, 36); g_P.wisteria = RGB(176, 146, 255); g_P.shadow = RGB(0, 0, 0); g_P.chip = RGB(28, 28, 28);
 }
 
 // ---------------------------------------------------------------- utilities
@@ -887,15 +869,15 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
     double elapsed = (double)(now - g_stateStart);
     float t = (float)(now * 0.001);
 
-    F3 base = dk ? F3{32, 32, 32} : F3{255, 255, 255};
-    F3 border = dk ? F3{66, 66, 64} : F3{226, 225, 222};
-    F3 badge = dk ? F3{40, 42, 70} : F3{234, 236, 250};
+    F3 base = dk ? F3{16, 16, 16} : F3{255, 255, 255};
+    F3 border = dk ? F3{62, 62, 62} : F3{226, 225, 222};
+    F3 badge = dk ? F3{58, 26, 42} : F3{234, 236, 250};
     F3 rib[3];
-    if (dk) { rib[0] = {130, 140, 240}; rib[1] = {165, 172, 248}; rib[2] = {205, 209, 252}; }
+    if (dk) { rib[0] = {240, 104, 154}; rib[1] = {248, 146, 184}; rib[2] = {252, 194, 216}; }
     else    { rib[0] = {94, 106, 210};  rib[1] = {140, 150, 232}; rib[2] = {190, 196, 244}; }
     F3 mark = rib[0];
     if (meeting) {
-        if (dk) { rib[0] = {244, 114, 182}; rib[1] = {248, 152, 202}; rib[2] = {252, 196, 226}; badge = {70, 32, 58}; }
+        if (dk) { rib[0] = {176, 146, 255}; rib[1] = {200, 180, 255}; rib[2] = {228, 218, 255}; badge = {46, 36, 80}; }
         else    { rib[0] = {190, 38, 120};  rib[1] = {226, 90, 160};  rib[2] = {244, 160, 206}; badge = {252, 230, 242}; }
         mark = rib[0];
     }
@@ -948,7 +930,7 @@ static void PaintPillFrame(int state, DWORD now, bool meeting) {
             float cov = Clamp01(0.5f - sd * S);
             F3 col = base;
             float shade = 1.0f - ly / H;
-            Blend(col, dk ? F3{44, 44, 44} : F3{244, 243, 241}, (dk ? shade : 1.0f - shade) * 0.5f);
+            Blend(col, dk ? F3{34, 34, 34} : F3{244, 243, 241}, (dk ? shade : 1.0f - shade) * 0.5f);
             Blend(col, border, Clamp01((sd * S + 1.7f) / 1.7f));
 
             float ef = Clamp01((lx - (x0 - 8.0f)) / 12.0f) * Clamp01(((x1 + 8.0f) - lx) / 12.0f);
@@ -3518,6 +3500,30 @@ static void BgRoundRect(uint32_t* buf, int w, int h, float x0, float y0, float x
         }
 }
 static float g_ui = 1.0f; // physical pixels per logical pixel, from the monitor dpi
+// five petals with the little notch in each tip, deeper pink toward the heart
+static void BgBlossom(uint32_t* buf, int w, int h, float cx, float cy, float R, float rot, Rgb outer, Rgb inner, Rgb heart, float alpha) {
+    const float PI = 3.14159265f;
+    int xa, ya, xb, yb;
+    BgBox(w, h, cx - R - 2, cy - R - 2, cx + R + 2, cy + R + 2, xa, ya, xb, yb);
+    for (int y = ya; y <= yb; y++)
+        for (int x = xa; x <= xb; x++) {
+            float dx = x + 0.5f - cx, dy = y + 0.5f - cy, rr = sqrtf(dx * dx + dy * dy);
+            float ph = 2.5f * (atan2f(dy, dx) - rot);
+            float k = roundf(ph / PI), ad = (ph - k * PI) / 2.5f;
+            float rho = R * (0.55f + 0.45f * sqrtf(fabsf(cosf(ph)))) - R * 0.15f * expf(-ad * ad / 0.02f);
+            float cov = Clamp01(rho - rr + 0.5f);
+            if (cov <= 0) continue;
+            float tt = Clamp01(rr / R);
+            Rgb c = LerpRgb(inner, outer, powf(tt, 0.85f));
+            PxBlend(buf, w, h, x, y, c, cov * alpha);
+        }
+    // stamens and the heart
+    for (int k = 0; k < 5; k++) {
+        float a = rot + k * 1.25664f + 0.628f;
+        BgDisc(buf, w, h, cx + cosf(a) * R * 0.34f, cy + sinf(a) * R * 0.34f, std::max(0.8f, R * 0.055f), 1.0f, heart, alpha);
+    }
+    BgDisc(buf, w, h, cx, cy, std::max(1.2f, R * 0.11f), 1.0f, heart, alpha);
+}
 static std::vector<uint32_t> g_bgStatic;
 static HDC g_bgDc = nullptr;
 static HBITMAP g_bgBmp = nullptr;
@@ -4668,13 +4674,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
             check("arrow keys and enter pick an option", !g_pop.open && ModeOf(g_cfg.shortcutMode) == 1);
             SetShortcutMode(0);
         }
-        g_cfg.theme = "dark";
-        ApplyTheme();
-        PumpFor(150);
-        check("theme switches live", g_P.dark);
-        g_cfg.theme = "light";
-        ApplyTheme();
-        check("window survives every page in both themes", [&]() { for (int pg = 0; pg < PG_COUNT; pg++) { SwitchPage(pg); PumpFor(60); } return g_mainWnd != nullptr; }());
+        check("the palette is dark and the accent is the logo pink", g_P.dark && GetRValue(g_P.accent) > 200 && GetBValue(g_P.accent) < 160 && GetGValue(g_P.accent) < 120);
+        check("window survives every page", [&]() { for (int pg = 0; pg < PG_COUNT; pg++) { SwitchPage(pg); PumpFor(60); } return g_mainWnd != nullptr; }());
         {   // the settings window animates petals, so a frame has to stay cheap
             SwitchPage(PG_GENERAL);
             PumpFor(200);
@@ -4810,7 +4811,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
             ShowWindow(ex, SW_RESTORE);
             SetForegroundWindow(ex);
         } else {
-            MessageBoxW(g_hwnd, L"lily is already running (look for its tray icon).", kAppName, MB_OK | MB_ICONINFORMATION);
+            // launching lily again while it sits in the tray opens its window, the same as the tray menu would
+            HWND running = nullptr;
+            while ((running = FindWindowExW(HWND_MESSAGE, running, kMainClass, nullptr)) != nullptr && running == g_hwnd) {}
+            { char lb[100]; _snprintf_s(lb, sizeof(lb), _TRUNCATE, "second launch, running instance window %p", (void*)running); Log(lb); }
+            if (running) PostMessageW(running, WM_COMMAND, IDM_OPEN_MAIN, 0);
         }
         ReleaseSapi(); CoUninitialize();
         return 0;

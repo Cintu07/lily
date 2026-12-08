@@ -1,7 +1,7 @@
-"""Generate lily.ico: an indigo rounded tile with five white bars shaped like a spoken phrase.
+"""Generate lily.ico: a pink rounded tile with a white five petal blossom.
 
 Sizes 16, 24, 32, 48 and 64 are drawn with 4x4 supersampling and stored as 32 bit BMP
-frames. The mark is the same one the app draws in its sidebar.
+frames. The blossom uses the same petal shape as the app: five lobes with a notch in each tip.
 Run it with `python make_icon.py`. It needs nothing beyond the standard library.
 """
 import math
@@ -11,20 +11,15 @@ SIZES = [16, 24, 32, 48, 64]
 SS = 4  # samples per axis
 
 
-BAR_H = [0.125, 0.225, 0.325, 0.225, 0.125]
-
-
-def bar_cov(x, y, S):
-    cx = S / 2.0
-    cy = S / 2.0
-    hw = S * 0.048
-    for i, h in enumerate(BAR_H):
-        bx = cx + (i - 2) * S * 0.15
-        hh = S * h
-        d = math.hypot(x - bx, max(abs(y - cy) - (hh - hw), 0.0)) - hw
-        if d <= 0:
-            return 1.0
-    return 0.0
+def blossom_cov(dx, dy, R, rot):
+    rr = math.hypot(dx, dy)
+    if rr > R * 1.05:
+        return 0.0
+    ph = 2.5 * (math.atan2(dy, dx) - rot)
+    k = round(ph / math.pi)
+    ad = (ph - k * math.pi) / 2.5
+    rho = R * (0.55 + 0.45 * math.sqrt(abs(math.cos(ph)))) - R * 0.15 * math.exp(-ad * ad / 0.02)
+    return 1.0 if rr <= rho else 0.0
 
 
 def tile_cov(x, y, S):
@@ -42,9 +37,26 @@ def sample(x, y, S):
     if not tile_cov(x, y, S):
         return (0.0, 0.0, 0.0, 0.0)
     t = y / S
-    col = (110 + (84 - 110) * t, 121 + (96 - 121) * t, 224 + (198 - 224) * t)  # top to bottom of the indigo
-    if bar_cov(x, y, S):
-        col = (255, 255, 255)
+    base = (236 + (210 - 236) * t, 100 + (70 - 100) * t, 148 + (120 - 148) * t)  # top to bottom of the pink
+    cx = cy = S / 2.0
+    R = S * 0.37
+    dx, dy = x - cx, y - cy
+    rr = math.hypot(dx, dy)
+    col = base
+    if blossom_cov(dx, dy, R, -math.pi / 2):
+        k = min(1.0, rr / R)
+        # pale at the rim, a little pink toward the heart
+        inner, outer = (255, 226, 238), (255, 255, 255)
+        col = tuple(inner[i] + (outer[i] - inner[i]) * (k ** 0.8) for i in range(3))
+    # stamens and the heart
+    if rr <= max(0.9, S * 0.045):
+        col = (196, 62, 110)
+    else:
+        for n in range(5):
+            a = -math.pi / 2 + n * 1.25664 + 0.628
+            sx, sy = cx + math.cos(a) * R * 0.34, cy + math.sin(a) * R * 0.34
+            if math.hypot(x - sx, y - sy) <= max(0.5, S * 0.03):
+                col = (214, 90, 134)
     return (col[0], col[1], col[2], 1.0)
 
 

@@ -4,7 +4,7 @@ lily is a small dictation app for windows. it sits in the tray, you hold a key a
 
 idle private memory measures about 5 mb and the exe is about 960 kb. that is the reason the app exists. most dictation tools load a speech model into ram and keep it there, so you pay for it all day whether you dictate or not. lily uses the recognizer windows already ships. there is nothing to download. nothing loads at startup. a neural engine is there when you want better accuracy, and it loads on first use and unloads again after it sits idle.
 
-![the settings window, light](docs/general-light.png)
+![the settings window](docs/general.png)
 
 ## quick start
 
@@ -17,7 +17,7 @@ you need windows 10 or 11, a microphone, and a speech recognizer installed for y
 
 ## the bar
 
-while you talk, a capsule slips in at the top of the screen. a round badge with three bars sits on the left, and the bars move with your voice. three ribbons flow across the rest. they swell as you speak, loudest in the middle, with older sound spreading outward. amber ribbons and rippling bars mean the text is being worked out. when the paste lands, the badge turns green with a tick, then a ring leaves it. a red cross with a short shake means lily heard nothing. meetings turn the ribbons pink. clicks pass through the bar and it never takes focus. it follows the theme and scales with the display.
+while you talk, a capsule slips in at the top of the screen. a round badge with three bars sits on the left, and the bars move with your voice. three ribbons flow across the rest. they swell as you speak, loudest in the middle, with older sound spreading outward. amber ribbons and rippling bars mean the text is being worked out. when the paste lands, the badge turns green with a tick, then a ring leaves it. a red cross with a short shake means lily heard nothing. meetings turn the ribbons violet. clicks pass through the bar and it never takes focus. it scales with the display.
 
 ![the bar in all of its states](docs/bar.png)
 
@@ -29,11 +29,9 @@ every screen is built from the same few parts, so once you know one you know all
 
 ![the output page with the live try box](docs/output.png)
 
-the look is plain on purpose. surfaces are near neutral, each layer one small step from the next, and thin borders do the separating. one indigo accent marks the main action. it also marks what is selected. shapes and icons are drawn with smooth edges at the real pixel size of your display. the dark version keeps the layout, with the same accent.
+the look is plain on purpose, and dark only. surfaces are near black with no colour cast, each layer one small step from the next, and thin borders do the separating. one pink accent, taken from the logo, marks the main action, the selection and every switch that is on. shapes and icons are drawn with smooth edges at the real pixel size of your display.
 
-![the settings window, dark](docs/general-night.png)
-
-colours keep one job each, which makes a screen easy to read at a glance. indigo is the main action, green is success, amber is work in progress, red is a problem or a recording, and pink is a meeting. hover is instant, controls show a hand cursor, and destructive buttons are red. deleting a dictation or a meeting shows an undo for a few seconds instead of asking first.
+colours keep one job each, which makes a screen easy to read at a glance. pink is the main action, green is success, amber is work in progress, red is a problem or a recording, and violet is a meeting. hover is instant, controls show a hand cursor, and destructive buttons are red. deleting a dictation or a meeting shows an undo for a few seconds instead of asking first.
 
 nothing on the page moves except the controls you touch. the window only redraws while the pointer or the keyboard is active, then wakes a few times a second. if windows is set to show no animations, the switches snap. a frame takes about 9 ms. an idle window costs nothing.
 
@@ -181,7 +179,7 @@ lily.exe --render-pill bar.bmp
 lily.exe --render-ui folder
 lily.exe --ui-scale=1.5 --render-ui folder
 ```
-draw the bar states and every settings screen to image files without showing anything. `--ui-scale` draws at that scale, and `--theme-dark` draws the night version. that is how the interface gets checked on a machine with no screen to spare and no microphone to speak into. the screenshots above come from it.
+draw the bar states and every settings screen to image files without showing anything. `--ui-scale` draws at that scale. that is how the interface gets checked on a machine with no screen to spare and no microphone to speak into. the screenshots above come from it.
 
 ```
 lily.exe mcp
@@ -214,7 +212,6 @@ starts the mcp server described below.
 | `spoken_punctuation`, `remove_fillers`, `fix_corrections`, `spoken_numbers`, `smart_capitalize` | `1` | the output steps. |
 | `dictate_raw` | `0` | paste exactly what was heard, with no steps. |
 | `script` | empty | the script step. |
-| `theme` | `light` | `light`, `dark`, or `auto` to follow windows. |
 | `pill_position` | `top` | `top` or `bottom`. where the bar appears. |
 | `start_with_windows` | `0` | add lily to the per user run key. |
 | `history_days` | `0` | drop history lines older than this many days. 0 keeps everything. |

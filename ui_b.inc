@@ -588,7 +588,7 @@ static void DrawToast() {
         RECT ar = RC(x0 + w - aw - U(6), y0 + U(7), x0 + w - U(6), y0 + h - U(7));
         bool hot = Hot(9500);
         if (hot) RRFill(UB, UW, UH, ar.left, ar.top, ar.right, ar.bottom, U(6), Col(g_P.dark ? RGB(214, 214, 211) : RGB(64, 62, 58)));
-        Tx(g_toast.label, ar.left, ar.top, ar.right - ar.left, ar.bottom - ar.top, g_fRow, g_P.dark ? RGB(70, 80, 190) : RGB(170, 180, 250),
+        Tx(g_toast.label, ar.left, ar.top, ar.right - ar.left, ar.bottom - ar.top, g_fRow, RGB(226, 86, 134),
            DT_CENTER | DT_VCENTER | DT_SINGLELINE, false);
         auto act = g_toast.action;
         AddHit(ar, 9500, HK_LINK, [act]() { g_toast.live = false; g_toast.expire = nullptr; if (act) act(); });
